@@ -27,13 +27,15 @@ class AbandonedWorkError(RuntimeError):
 class ExecutionHolder:
     """One agent call's marker, shared by reference with the call's work."""
 
-    __slots__ = ("_flagged", "deadline", "label", "parent")
+    __slots__ = ("_flagged", "_tool_uses", "deadline", "label", "parent")
 
     def __init__(self, label: str, parent: ExecutionHolder | None) -> None:
         self.label = label
         self.parent = parent
         self.deadline: float | None = None
         self._flagged = False
+        # Uses of each tool object made by this call, keyed by id().
+        self._tool_uses: dict[int, int] = {}
 
     @property
     def flagged(self) -> bool:
@@ -92,6 +94,29 @@ def is_abandoned(holder: ExecutionHolder | None = None) -> bool:
     """Whether the given holder (the current one by default) is abandoned."""
     holder = _current.get() if holder is None else holder
     return holder is not None and holder.abandoned()
+
+
+def record_tool_use(tool: object) -> None:
+    """Count one use of ``tool`` for the current call."""
+    holder = _current.get()
+    if holder is not None:
+        with _flag_lock:
+            key = id(tool)
+            holder._tool_uses[key] = holder._tool_uses.get(key, 0) + 1
+
+
+def own_tool_uses(tool: object) -> int | None:
+    """The current call's own uses of ``tool`` when its work is abandoned.
+
+    Abandoned work does not count its uses on the tool object later calls
+    share; its uses stay limited by this count instead. ``None`` when the
+    work is not abandoned, and the shared count applies.
+    """
+    holder = _current.get()
+    if holder is None or not holder.abandoned():
+        return None
+    with _flag_lock:
+        return holder._tool_uses.get(id(tool), 0)
 
 
 def flag_execution(holder: ExecutionHolder | None) -> None:

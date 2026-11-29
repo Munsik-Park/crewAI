@@ -13,7 +13,11 @@ from crewai_core.printer import PRINTER
 import json5
 from json_repair import repair_json
 
-from crewai.core.abandoned_work import is_abandoned
+from crewai.core.abandoned_work import (
+    is_abandoned,
+    own_tool_uses,
+    record_tool_use,
+)
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.tool_usage_events import (
     ToolSelectionErrorEvent,
@@ -440,12 +444,12 @@ class ToolUsage:
                                 content=f"Tool '{sanitize_tool_name(available_tool.name)}' usage: {available_tool.current_usage_count}/{available_tool.max_usage_count}",
                                 color="blue",
                             )
-                    elif (
-                        available_tool
-                        and hasattr(available_tool, "current_usage_count")
-                        and not is_abandoned()
+                    elif available_tool and hasattr(
+                        available_tool, "current_usage_count"
                     ):
-                        available_tool.current_usage_count += 1
+                        record_tool_use(available_tool)
+                        if own_tool_uses(available_tool) is None:
+                            available_tool.current_usage_count += 1
                         if (
                             hasattr(available_tool, "max_usage_count")
                             and available_tool.max_usage_count is not None
@@ -705,12 +709,12 @@ class ToolUsage:
                                 content=f"Tool '{sanitize_tool_name(available_tool.name)}' usage: {available_tool.current_usage_count}/{available_tool.max_usage_count}",
                                 color="blue",
                             )
-                    elif (
-                        available_tool
-                        and hasattr(available_tool, "current_usage_count")
-                        and not is_abandoned()
+                    elif available_tool and hasattr(
+                        available_tool, "current_usage_count"
                     ):
-                        available_tool.current_usage_count += 1
+                        record_tool_use(available_tool)
+                        if own_tool_uses(available_tool) is None:
+                            available_tool.current_usage_count += 1
                         if (
                             hasattr(available_tool, "max_usage_count")
                             and available_tool.max_usage_count is not None
@@ -816,10 +820,16 @@ class ToolUsage:
         Returns:
             Error message if limit reached, None otherwise
         """
+        # A structured tool's count is already the call's own; any other tool
+        # object is shared, and abandoned work is held to its own uses.
+        own_uses = (
+            None if hasattr(tool, "_increment_usage_count") else own_tool_uses(tool)
+        )
+        used = getattr(tool, "current_usage_count", 0) if own_uses is None else own_uses
         if (
             hasattr(tool, "max_usage_count")
             and tool.max_usage_count is not None
-            and tool.current_usage_count >= tool.max_usage_count
+            and used >= tool.max_usage_count
         ):
             return f"Tool '{tool_name}' has reached its usage limit of {tool.max_usage_count} times and cannot be used anymore."
         return None

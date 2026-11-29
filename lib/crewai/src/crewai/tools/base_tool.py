@@ -29,7 +29,7 @@ from pydantic import (
 from pydantic_core import CoreSchema, core_schema
 from typing_extensions import TypeIs
 
-from crewai.core.abandoned_work import is_abandoned
+from crewai.core.abandoned_work import own_tool_uses, record_tool_use
 from crewai.tools.structured_tool import (
     CrewStructuredTool,
     _deserialize_schema,
@@ -337,10 +337,9 @@ class BaseTool(BaseModel, ABC):
             recognise the message.
         """
         with self._usage_lock:
-            if (
-                self.max_usage_count is not None
-                and self.current_usage_count >= self.max_usage_count
-            ):
+            own_uses = own_tool_uses(self)
+            used = self.current_usage_count if own_uses is None else own_uses
+            if self.max_usage_count is not None and used >= self.max_usage_count:
                 return ToolFailure(
                     message=(
                         f"Tool '{self.name}' has reached its usage limit of "
@@ -348,9 +347,10 @@ class BaseTool(BaseModel, ABC):
                     ),
                     reason=ToolFailureReason.USAGE_LIMIT,
                 )
-            # A use by work whose agent call has timed out is not counted on
-            # this shared object; the call's own structured tool counts it.
-            if not is_abandoned():
+            record_tool_use(self)
+            # A use by work whose agent call has timed out is counted for
+            # that call only, not on this object that later calls share.
+            if own_uses is None:
                 self.current_usage_count += 1
             return None
 

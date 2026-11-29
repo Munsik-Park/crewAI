@@ -1760,15 +1760,22 @@ def test_task_with_max_execution_time_exceeded():
         agent=researcher,
     )
 
+    workers: list[threading.Thread] = []
     try:
         with pytest.raises(TimeoutError):
             task.execute_sync(agent=researcher)
     finally:
         release.set()
         # The worker the limit left running (agent/core.py's thread pool).
-        for thread in set(threading.enumerate()) - threads_before:
-            if thread.name.startswith("ThreadPoolExecutor-"):
-                thread.join(10)
+        workers = [
+            thread
+            for thread in set(threading.enumerate()) - threads_before
+            if thread.name.startswith("ThreadPoolExecutor-")
+        ]
+        for thread in workers:
+            thread.join(10)
+    assert workers, "the timed-out work should have run in a worker thread"
+    assert not any(thread.is_alive() for thread in workers), "the worker did not end"
 
 
 @pytest.mark.vcr()
