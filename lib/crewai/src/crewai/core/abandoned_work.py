@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 import threading
+from typing import Any
 
 
 class AbandonedWorkError(RuntimeError):
@@ -27,7 +28,7 @@ class AbandonedWorkError(RuntimeError):
 class ExecutionHolder:
     """One agent call's marker, shared by reference with the call's work."""
 
-    __slots__ = ("_flagged", "_tool_uses", "deadline", "label", "parent")
+    __slots__ = ("_flagged", "_tool_uses", "deadline", "executor", "label", "parent")
 
     def __init__(self, label: str, parent: ExecutionHolder | None) -> None:
         self.label = label
@@ -36,6 +37,8 @@ class ExecutionHolder:
         self._flagged = False
         # Uses of each tool object made by this call, keyed by id().
         self._tool_uses: dict[int, int] = {}
+        # The executor this call runs on, set when the call builds it.
+        self.executor: Any = None
 
     @property
     def flagged(self) -> bool:

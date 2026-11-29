@@ -1,7 +1,9 @@
 """Agent.max_execution_time: the error at the deadline, a later call on the
 same agent after a timeout (sync and async entries), and the timed-out work's
-tool uses held to its own call's ``max_usage_count``, and an install question
-of the timed-out work beside a later call's human-feedback request.
+tool uses held to its own call's ``max_usage_count``, an install question
+of the timed-out work beside a later call's human-feedback request, and a
+coworker call of the timed-out work still preparing when a later call on that
+coworker starts.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -19,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from crewai import Agent, Task
+import crewai.agent.core as agent_core
 from crewai.core.providers import console_input
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.event_context import _event_id_stack, get_last_event_id
@@ -473,3 +476,111 @@ def test_timed_out_install_question_passes_on_a_later_requests_line(
         time.sleep(0.5)
         crewai_event_bus.flush()
         stdin.close()
+
+
+@pytest.mark.parametrize("first_build", ["later_call", "timed_out_call"])
+def test_later_call_on_coworker_is_not_taken_over_by_a_preparing_timed_out_call(
+    monkeypatch: pytest.MonkeyPatch, first_build: str
+) -> None:
+    """A's tool runs a call on coworker B (BONE) that is still preparing at A's
+    deadline; a later call on B (BTWO) starts meanwhile. Whichever of the two
+    builds its executor first, BTWO runs on its own executor and returns its
+    own answer, and BONE neither refuses it nor changes its executor."""
+    gates = {"BONE": threading.Event(), "BTWO": threading.Event()}
+    preparing = {"BONE": threading.Event(), "BTWO": threading.Event()}
+    asked = {"BONE": threading.Event(), "BTWO": threading.Event()}
+    answer = {"BONE": threading.Event(), "BTWO": threading.Event()}
+    retrieve = agent_core.handle_knowledge_retrieval
+
+    def held_retrieval(agent: Agent, task: Task, *args: Any, **kwargs: Any) -> Any:
+        name = task.description.split()[0]
+        if name in gates:
+            preparing[name].set()
+            gates[name].wait(HOLD)
+        return retrieve(agent, task, *args, **kwargs)
+
+    monkeypatch.setattr(agent_core, "handle_knowledge_retrieval", held_retrieval)
+
+    def step(name: str) -> Callable[[], str]:
+        def reply() -> str:
+            asked[name].set()
+            answer[name].wait(HOLD)
+            return _final(f"answer-{name}")
+
+        return reply
+
+    b_llm = ScriptedLLM({"BONE": [step("BONE")], "BTWO": [step("BTWO")]})
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        cache=False,
+        verbose=False,
+        max_retry_limit=2,
+    )
+    bone: dict[str, Any] = {}
+
+    class CallCoworker(BaseTool):
+        name: str = "call_coworker"
+        description: str = "Runs a call on the coworker."
+
+        def _run(self) -> str:
+            try:
+                bone["result"] = coworker.execute_task(_task(coworker, "BONE"))
+            except BaseException as e:
+                bone["raised"] = e
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("call_coworker"), _final("answer-A")]})
+    agent = _agent(a_llm, [CallCoworker()])
+    btwo: dict[str, Any] = {}
+
+    def run_btwo() -> None:
+        try:
+            btwo["result"] = coworker.execute_task(_task(coworker, "BTWO"))
+        except BaseException as e:
+            btwo["raised"] = e
+
+    thread_b = threading.Thread(target=run_btwo, daemon=True)
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "ATASK"))
+        assert preparing["BONE"].is_set(), "BONE should be preparing at the deadline"
+
+        thread_b.start()
+        assert preparing["BTWO"].wait(HOLD)
+        if first_build == "later_call":
+            gates["BTWO"].set()
+            assert asked["BTWO"].wait(HOLD), "BTWO did not reach its model call"
+            btwo_executor = coworker.agent_executor
+            assert btwo_executor is not None
+            gates["BONE"].set()
+            assert asked["BONE"].wait(HOLD), "BONE did not reach its model call"
+        else:
+            gates["BONE"].set()
+            assert asked["BONE"].wait(HOLD), "BONE did not reach its model call"
+            gates["BTWO"].set()
+            assert asked["BTWO"].wait(HOLD), "BTWO did not reach its model call"
+            btwo_executor = coworker.agent_executor
+            assert btwo_executor is not None
+        assert btwo_executor.task is not None
+        assert btwo_executor.task.description == "BTWO do it"
+        assert coworker.agent_executor is btwo_executor
+
+        answer["BTWO"].set()
+        thread_b.join(HOLD)
+        assert btwo.get("result") == "answer-BTWO", repr(btwo)
+        assert coworker._times_executed == 0
+        assert b_llm.calls_for("BTWO") == 1
+        answer["BONE"].set()
+        assert _wait_until(lambda: bool(bone)), "BONE did not end"
+        assert bone.get("result") == "answer-BONE", repr(bone)
+        assert b_llm.calls_for("BONE") == 1
+    finally:
+        for event in (*gates.values(), *answer.values()):
+            event.set()
+        thread_b.join(HOLD)
+        _wait_until(lambda: bool(bone))
+        time.sleep(0.5)
+        crewai_event_bus.flush()

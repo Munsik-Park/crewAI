@@ -177,6 +177,9 @@ _EXECUTOR_CLASS_MAP: dict[str, type] = {
     "AgentExecutor": AgentExecutor,
 }
 _conversation_flow_lock = Lock()
+# Held while a call claims, lets go of or builds an agent's executor, so that
+# these steps of overlapping calls do not interleave.
+_executor_hand_off_lock = Lock()
 
 
 def _is_resuming_agent_executor(
@@ -1139,15 +1142,34 @@ class Agent(BaseAgent):
                 "inside has timed out."
             )
         holder, token = open_execution(str(task.description))
-        previous = self._executor_taken_by
-        if previous is not None and previous.abandoned():
-            self.agent_executor = None
-            old_handler = self.tools_handler
-            self.tools_handler = ToolsHandler(
-                cache=old_handler.cache if old_handler is not None else None
-            )
-        self._executor_taken_by = holder
+        with _executor_hand_off_lock:
+            self._let_go_of_abandoned_executor(holder)
+            self._executor_taken_by = holder
         return token
+
+    def _let_go_of_abandoned_executor(self, holder: ExecutionHolder | None) -> None:
+        """Drop the executor and tools handler when another call that has
+        timed out was the last to take them; that work keeps running on them."""
+        previous = self._executor_taken_by
+        if previous is None or previous is holder or not previous.abandoned():
+            return
+        self.agent_executor = None
+        self._executor_taken_by = None
+        self.tools_handler = self._fresh_tools_handler()
+
+    def _fresh_tools_handler(self) -> ToolsHandler:
+        """A new tools handler sharing the current one's cache."""
+        old_handler = self.tools_handler
+        return ToolsHandler(
+            cache=old_handler.cache if old_handler is not None else None
+        )
+
+    def _call_executor(self) -> AgentExecutor | None:
+        """The executor the current call built, else the agent's."""
+        holder = current_execution()
+        if holder is not None and holder.executor is not None:
+            return cast(AgentExecutor, holder.executor)
+        return self.agent_executor
 
     def _execute_with_timeout(self, task_prompt: str, task: Task, timeout: int) -> Any:
         """Execute a task with a timeout.
@@ -1205,14 +1227,15 @@ class Agent(BaseAgent):
         Returns:
             The output of the agent.
         """
-        if not self.agent_executor:
+        agent_executor = self._call_executor()
+        if not agent_executor:
             raise RuntimeError("Agent executor is not initialized.")
 
-        invoke_result = self.agent_executor.invoke(
+        invoke_result = agent_executor.invoke(
             {
                 "input": task_prompt,
-                "tool_names": self.agent_executor.tools_names,
-                "tools": self.agent_executor.tools_description,
+                "tool_names": agent_executor.tools_names,
+                "tools": agent_executor.tools_description,
                 "ask_for_human_input": task.human_input,
             }
         )
@@ -1367,14 +1390,15 @@ class Agent(BaseAgent):
         Returns:
             The output of the agent.
         """
-        if not self.agent_executor:
+        agent_executor = self._call_executor()
+        if not agent_executor:
             raise RuntimeError("Agent executor is not initialized.")
 
-        result = await self.agent_executor.ainvoke(
+        result = await agent_executor.ainvoke(
             {
                 "input": task_prompt,
-                "tool_names": self.agent_executor.tools_names,
-                "tools": self.agent_executor.tools_description,
+                "tool_names": agent_executor.tools_names,
+                "tools": agent_executor.tools_description,
                 "ask_for_human_input": task.human_input,
             }
         )
@@ -1426,53 +1450,106 @@ class Agent(BaseAgent):
     def create_agent_executor(
         self, tools: list[BaseTool] | None = None, task: Task | None = None
     ) -> None:
-        """Create the AgentExecutor for the agent."""
+        """Create the AgentExecutor for the agent.
+
+        An executor last taken by another call whose work has timed out is left
+        to that work and a new one is built. A call whose own work has timed
+        out while a later call holds the agent's executor builds one for itself
+        and does not touch the agent's.
+        """
         configured_tools = tools if tools is not None else self.tools or []
         raw_tools = self._add_skill_loader_tool(list(configured_tools), task=task)
         parsed_tools = parse_tools(raw_tools)
 
         prompt, stop_words, rpm_limit_fn = self._build_execution_prompt(raw_tools)
 
-        if self.agent_executor is not None:
-            self._update_executor_parameters(
-                task=task,
-                tools=parsed_tools,
-                raw_tools=raw_tools,
-                prompt=prompt,
-                stop_words=stop_words,
-                rpm_limit_fn=rpm_limit_fn,
-            )
-        else:
-            if not isinstance(self.llm, BaseLLM):
-                raise RuntimeError(
-                    "LLM must be resolved before creating agent executor."
+        holder = current_execution()
+        with _executor_hand_off_lock:
+            self._let_go_of_abandoned_executor(holder)
+            owner = self._executor_taken_by
+            if (
+                holder is not None
+                and holder.abandoned()
+                and owner is not None
+                and owner is not holder
+                and self.agent_executor is not None
+            ):
+                # This call's work has timed out and a later call holds the
+                # agent's executor: run on a new one, leaving the agent's alone.
+                holder.executor = self._new_agent_executor(
+                    task,
+                    parsed_tools,
+                    raw_tools,
+                    prompt,
+                    stop_words,
+                    rpm_limit_fn,
+                    self._fresh_tools_handler(),
                 )
-            self.agent_executor = self.executor_class(
-                llm=self.llm,
-                task=task,
-                agent=self,
-                crew=self.crew,
-                tools=parsed_tools,
-                prompt=prompt,
-                original_tools=raw_tools,
-                stop_words=stop_words,
-                max_iter=self.max_iter,
-                tools_handler=self.tools_handler,
-                tools_names=get_tool_names(parsed_tools),
-                tools_description=render_text_description_and_args(parsed_tools),
-                step_callback=self.step_callback,
-                function_calling_llm=self.function_calling_llm,
-                respect_context_window=self.respect_context_window,
-                request_within_rpm_limit=rpm_limit_fn,
-                callbacks=[TokenCalcHandler(self._token_process)],
-                response_model=(
-                    task.response_model or task.output_pydantic or task.output_json
+                return
+            if holder is not None:
+                self._executor_taken_by = holder
+            if self.agent_executor is not None:
+                self._update_executor_parameters(
+                    task=task,
+                    tools=parsed_tools,
+                    raw_tools=raw_tools,
+                    prompt=prompt,
+                    stop_words=stop_words,
+                    rpm_limit_fn=rpm_limit_fn,
                 )
-                if task
-                else None,
+            else:
+                self.agent_executor = self._new_agent_executor(
+                    task,
+                    parsed_tools,
+                    raw_tools,
+                    prompt,
+                    stop_words,
+                    rpm_limit_fn,
+                    self.tools_handler,
+                )
+            if holder is not None:
+                holder.executor = self.agent_executor
+
+    def _new_agent_executor(
+        self,
+        task: Task | None,
+        parsed_tools: list[CrewStructuredTool],
+        raw_tools: list[BaseTool],
+        prompt: SystemPromptResult | StandardPromptResult,
+        stop_words: list[str],
+        rpm_limit_fn: Callable[[], bool] | None,
+        tools_handler: ToolsHandler | None,
+    ) -> AgentExecutor:
+        """Build an executor of ``executor_class`` for the given task and tools."""
+        if not isinstance(self.llm, BaseLLM):
+            raise RuntimeError("LLM must be resolved before creating agent executor.")
+        executor = self.executor_class(
+            llm=self.llm,
+            task=task,
+            agent=self,
+            crew=self.crew,
+            tools=parsed_tools,
+            prompt=prompt,
+            original_tools=raw_tools,
+            stop_words=stop_words,
+            max_iter=self.max_iter,
+            tools_handler=tools_handler,
+            tools_names=get_tool_names(parsed_tools),
+            tools_description=render_text_description_and_args(parsed_tools),
+            step_callback=self.step_callback,
+            function_calling_llm=self.function_calling_llm,
+            respect_context_window=self.respect_context_window,
+            request_within_rpm_limit=rpm_limit_fn,
+            callbacks=[TokenCalcHandler(self._token_process)],
+            response_model=(
+                task.response_model or task.output_pydantic or task.output_json
             )
-            if isinstance(self.agent_executor, AgentExecutor):
-                self.agent_executor.use_better_compaction = self.use_better_compaction
+            if task
+            else None,
+        )
+        if isinstance(executor, AgentExecutor):
+            executor.use_better_compaction = self.use_better_compaction
+        return executor
 
     def _update_executor_parameters(
         self,
