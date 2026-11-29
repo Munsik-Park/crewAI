@@ -1,5 +1,6 @@
-"""Agent.max_execution_time: the error at the deadline, and a later call on the
-same agent after a timeout (sync and async entries).
+"""Agent.max_execution_time: the error at the deadline, a later call on the
+same agent after a timeout (sync and async entries), and the timed-out work's
+tool uses held to its own call's ``max_usage_count``.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -12,9 +13,8 @@ from collections.abc import Callable
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
-
-import pytest
 
 from crewai import Agent, Task
 from crewai.events.event_bus import crewai_event_bus
@@ -26,6 +26,7 @@ from crewai.events.types.agent_events import (
 from crewai.events.types.tool_usage_events import ToolUsageFinishedEvent
 from crewai.llms.base_llm import BaseLLM
 from crewai.tools import BaseTool
+import pytest
 
 
 LIMIT = 1
@@ -44,7 +45,7 @@ class ScriptedLLM(BaseLLM):
     """Replies from a script per task; the task is the one named first in the
     request (`<NAME> do it`)."""
 
-    def __init__(self, script: dict[str, list[str | Callable[[], str]]]) -> None:
+    def __init__(self, script: dict[str, list[Any]]) -> None:
         super().__init__(model="scripted")
         object.__setattr__(self, "_script", script)
         object.__setattr__(self, "_counts", {})
@@ -59,7 +60,7 @@ class ScriptedLLM(BaseLLM):
         from_task: Any = None,
         from_agent: Any = None,
         response_model: Any = None,
-    ) -> str:
+    ) -> Any:
         text = (
             messages
             if isinstance(messages, str)
@@ -84,6 +85,33 @@ class ScriptedLLM(BaseLLM):
 
     def get_context_window_size(self) -> int:
         return 100_000
+
+
+class NativeScriptedLLM(ScriptedLLM):
+    """The same, with native tool calls: a step may be a list of tool calls."""
+
+    def supports_function_calling(self) -> bool:
+        return True
+
+
+def _tool_call(name: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=f"call_{name}_{time.monotonic_ns()}",
+        type="function",
+        function=SimpleNamespace(name=name, arguments="{}"),
+    )
+
+
+class CountedTool(BaseTool):
+    """Returns at once; counts its runs."""
+
+    name: str = "counted_tool"
+    description: str = "Returns at once."
+    ran: int = 0
+
+    def _run(self) -> str:
+        self.ran += 1
+        return "COUNTED"
 
 
 class BlockingTool(BaseTool):
@@ -303,3 +331,44 @@ async def test_caller_event_linkage_after_successful_aexecute_task_with_limit() 
     else:
         # wait_for runs it in a task of its own, with a context of its own.
         assert completed[0].previous_event_id == started[0].event_id
+
+
+@pytest.mark.parametrize(
+    "used_before", [False, True], ids=["none-before", "one-before"]
+)
+def test_timed_out_work_tool_uses_stay_within_its_own_usage_limit(
+    used_before: bool,
+) -> None:
+    """After A's TimeoutError its work goes on asking for a tool with
+    ``max_usage_count=1`` (native tool calls): the tool runs once in A's call
+    and its leftover work together, and a later call still gets its one use."""
+    release, runs = threading.Event(), Runs()
+    slow = BlockingTool(release=release, runs=runs)
+    counted = CountedTool(max_usage_count=1)
+    attempts = 2 if used_before else 3
+    a_steps: list[Any] = [[_tool_call("counted_tool")]] if used_before else []
+    a_steps += [[_tool_call("slow_tool")]]
+    a_steps += [[_tool_call("counted_tool")] for _ in range(attempts)]
+    a_steps += ["answer-A"]
+    llm = NativeScriptedLLM(
+        {"ATASK": a_steps, "BTASK": [[_tool_call("counted_tool")], "answer-B"]}
+    )
+    agent = _agent(llm, [slow, counted])
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "ATASK"))
+        assert counted.ran == (1 if used_before else 0)
+
+        release.set()
+        deadline = time.monotonic() + HOLD
+        while llm.calls_for("ATASK") < len(a_steps) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.5)  # the last step records its result
+        assert llm.calls_for("ATASK") == len(a_steps), "A's work did not finish"
+        assert counted.ran == 1, f"the tool ran {counted.ran} times for A's call"
+
+        agent.max_execution_time = 10
+        assert agent.execute_task(_task(agent, "BTASK")) == "answer-B"
+        assert counted.ran == 2, "a later call should still get its own use"
+    finally:
+        _settle(release, runs)
