@@ -1,6 +1,7 @@
 """Agent.max_execution_time: the error at the deadline, a later call on the
 same agent after a timeout (sync and async entries), and the timed-out work's
-tool uses held to its own call's ``max_usage_count``.
+tool uses held to its own call's ``max_usage_count``, and an install question
+of the timed-out work beside a later call's human-feedback request.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -10,6 +11,7 @@ started to end before it returns.
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 import sys
 import threading
 import time
@@ -17,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from crewai import Agent, Task
+from crewai.core.providers import console_input
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.event_context import _event_id_stack, get_last_event_id
 from crewai.events.types.agent_events import (
@@ -372,3 +375,101 @@ def test_timed_out_work_tool_uses_stay_within_its_own_usage_limit(
         assert counted.ran == 2, "a later call should still get its own use"
     finally:
         _settle(release, runs)
+
+
+class AsksToInstallTool(BaseTool):
+    """Asks the install question that crewAI's shipped tools ask; records the
+    answer."""
+
+    name: str = "install_tool"
+    description: str = "Asks whether to install a package."
+    answers: Any = None
+
+    def _run(self) -> str:
+        answer: Any
+        try:
+            answer = console_input.confirm("Install the package for A?")
+        except BaseException as e:
+            answer = type(e).__name__
+        self.answers.append(answer)
+        return f"INSTALL={answer}"
+
+
+def _wait_until(cond: Callable[[], bool], timeout: float = HOLD) -> bool:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def _live_read_waits() -> bool:
+    """A console read of work that has not timed out waits for a line."""
+    router = console_input._ROUTER
+    with router._cond:
+        return any(not r.done and not r.gone() for r in router._waiters)
+
+
+def test_timed_out_install_question_passes_on_a_later_requests_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A's install question is reading when A's call times out; B, a later
+    call on the same agent, then waits for human feedback. The lines typed for
+    B go to B: the question is not asked again and does not take them."""
+    r, w = os.pipe()
+    stdin = os.fdopen(r, "r")
+    writer = os.fdopen(w, "w")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    answers: list[Any] = []
+    llm = ScriptedLLM(
+        {
+            "ATASK": [_action("install_tool"), _final("answer-A")],
+            "BTASK": [_final("answer-B"), _final("answer-B-revised")],
+        }
+    )
+    agent = _agent(llm, [AsksToInstallTool(answers=answers)])
+    task_b = _task(agent, "BTASK")
+    task_b.human_input = True
+    b: dict[str, Any] = {}
+
+    def run_b() -> None:
+        try:
+            b["result"] = agent.execute_task(task_b)
+        except BaseException as e:
+            b["error"] = e
+
+    def type_line(line: str) -> None:
+        writer.write(line + "\n")
+        writer.flush()
+
+    thread_b = threading.Thread(target=run_b, daemon=True)
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "ATASK"))
+        assert console_input._ROUTER.busy(), "A's install question should be reading"
+        assert answers == []
+
+        agent.max_execution_time = 10
+        thread_b.start()
+        assert _wait_until(_live_read_waits), "B's feedback request did not wait"
+        type_line("looks good")
+        assert _wait_until(
+            lambda: llm.calls_for("BTASK") == 2 and _live_read_waits()
+        ), f"B did not get the line typed for it; A's question answered {answers}"
+        type_line("")
+        thread_b.join(HOLD)
+
+        assert b.get("result") == "answer-B-revised", repr(b)
+        assert answers == [False], "A's question should end as a no, unanswered"
+        assert _wait_until(lambda: llm.calls_for("ATASK") == 2), "A's work did not end"
+        shown = capsys.readouterr().out
+        assert shown.count("Install the package for A?") == 1, shown
+        assert "has been withdrawn" in shown
+    finally:
+        writer.close()
+        thread_b.join(HOLD)
+        _wait_until(lambda: bool(answers))
+        time.sleep(0.5)
+        crewai_event_bus.flush()
+        stdin.close()

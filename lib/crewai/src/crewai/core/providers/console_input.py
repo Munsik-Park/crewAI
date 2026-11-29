@@ -315,13 +315,15 @@ def _answer(value: str, default: bool) -> bool | None:
 
 
 def confirm(text: str, default: bool = False) -> bool:
-    """Ask a yes/no question on the console with ``click.confirm``.
+    """Ask a yes/no question on the console, as ``click.confirm`` asks it.
 
     For crewAI's own packages (the install questions of the tools it ships).
     In work whose agent call has timed out nothing is shown and the answer is
-    no. While another of crewAI's console reads is in progress the question is
-    shown at once and waits its turn; a line handed to it is read as
-    ``click.confirm`` reads one.
+    no. Asked outside any agent call while none of crewAI's console reads is
+    in progress, it is ``click.confirm`` itself. Otherwise each answer is read
+    as one routed line, so a line that comes after the call has timed out is
+    passed on like any other line of that work, and the question is neither
+    asked again nor answered by it.
 
     Raises:
         click.Abort: End of input or an interrupt, as with ``click.confirm``.
@@ -330,24 +332,21 @@ def confirm(text: str, default: bool = False) -> bool:
 
     if is_abandoned():
         return False
+    suffix = "[Y/n]" if default else "[y/N]"
     with console_prompt():
         while True:
             rec = _Read(current_execution(), is_async=False)
             try:
-                if not _ROUTER.busy():
-                    value = _ROUTER.read(
-                        lambda: click.confirm(text, default=default), rec
+                if rec.holder is None and not _ROUTER.busy():
+                    return bool(
+                        _ROUTER.read(lambda: click.confirm(text, default=default), rec)
                     )
-                else:
-                    suffix = "[Y/n]" if default else "[y/N]"
-                    value = _ROUTER.read(_physical_input, rec, f"{text} {suffix}: ")
+                value = _ROUTER.read(_physical_input, rec, f"{text} {suffix}: ")
             except ConsoleReadWithdrawnError:
                 return False
             except (KeyboardInterrupt, EOFError):
                 click.echo()
                 raise click.Abort() from None
-            if isinstance(value, bool):
-                return value
             answer = _answer(str(value), default)
             if answer is not None:
                 return answer
