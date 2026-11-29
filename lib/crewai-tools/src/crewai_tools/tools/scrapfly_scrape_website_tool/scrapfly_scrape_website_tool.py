@@ -51,9 +51,9 @@ class ScrapflyScrapeWebsiteTool(BaseTool):
         try:
             from scrapfly import ScrapflyClient  # type: ignore[import-untyped]
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'scrapfly-sdk' package. Would you like to install it?"
             ):
                 import subprocess

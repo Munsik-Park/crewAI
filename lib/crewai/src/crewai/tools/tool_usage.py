@@ -13,6 +13,7 @@ from crewai_core.printer import PRINTER
 import json5
 from json_repair import repair_json
 
+from crewai.core.abandoned_work import is_abandoned
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.tool_usage_events import (
     ToolSelectionErrorEvent,
@@ -416,7 +417,13 @@ class ToolUsage:
                         result_as_answer = available_tool.result_as_answer
                         data["result_as_answer"] = result_as_answer
 
-                    if self.agent and hasattr(self.agent, "tools_results"):
+                    # Work whose agent call has timed out leaves no result on
+                    # the agent: a later call must not return it as its own.
+                    if (
+                        self.agent
+                        and hasattr(self.agent, "tools_results")
+                        and not is_abandoned()
+                    ):
                         self.agent.tools_results.append(data)
 
                     if available_tool and hasattr(
@@ -433,8 +440,10 @@ class ToolUsage:
                                 content=f"Tool '{sanitize_tool_name(available_tool.name)}' usage: {available_tool.current_usage_count}/{available_tool.max_usage_count}",
                                 color="blue",
                             )
-                    elif available_tool and hasattr(
-                        available_tool, "current_usage_count"
+                    elif (
+                        available_tool
+                        and hasattr(available_tool, "current_usage_count")
+                        and not is_abandoned()
                     ):
                         available_tool.current_usage_count += 1
                         if (
@@ -673,7 +682,13 @@ class ToolUsage:
                         result_as_answer = available_tool.result_as_answer
                         data["result_as_answer"] = result_as_answer
 
-                    if self.agent and hasattr(self.agent, "tools_results"):
+                    # Work whose agent call has timed out leaves no result on
+                    # the agent: a later call must not return it as its own.
+                    if (
+                        self.agent
+                        and hasattr(self.agent, "tools_results")
+                        and not is_abandoned()
+                    ):
                         self.agent.tools_results.append(data)
 
                     if available_tool and hasattr(
@@ -690,8 +705,10 @@ class ToolUsage:
                                 content=f"Tool '{sanitize_tool_name(available_tool.name)}' usage: {available_tool.current_usage_count}/{available_tool.max_usage_count}",
                                 color="blue",
                             )
-                    elif available_tool and hasattr(
-                        available_tool, "current_usage_count"
+                    elif (
+                        available_tool
+                        and hasattr(available_tool, "current_usage_count")
+                        and not is_abandoned()
                     ):
                         available_tool.current_usage_count += 1
                         if (

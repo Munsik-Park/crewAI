@@ -68,6 +68,15 @@ from crewai.agents.agent_builder.base_agent import (
 )
 from crewai.agents.agent_executor import AgentExecutor
 from crewai.agents.cache.cache_handler import CacheHandler
+from crewai.agents.tools_handler import ToolsHandler
+from crewai.core.abandoned_work import (
+    ExecutionHolder,
+    close_execution,
+    current_execution,
+    flag_execution,
+    is_abandoned,
+    open_execution,
+)
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.agent_events import (
     AgentExecutionCompletedEvent,
@@ -259,6 +268,10 @@ class Agent(BaseAgent):
     model_config = ConfigDict()
 
     _times_executed: int = PrivateAttr(default=0)
+    # The execution (see crewai.core.abandoned_work) that last took this
+    # agent's executor; an executor taken by work whose call has timed out is
+    # not reused by a later call.
+    _executor_taken_by: ExecutionHolder | None = PrivateAttr(default=None)
     # The construction-time ``llm_overlay`` read happened; see post_init_setup.
     _overlay_read: bool = PrivateAttr(default=False)
     # The llm the agent was declared with, resolved before any overlay read: what
@@ -929,6 +942,8 @@ class Agent(BaseAgent):
         )
         if e.__class__.__module__.startswith("litellm"):
             raise e
+        if is_abandoned():
+            raise e
         self._times_executed += 1
         if self._times_executed > self.max_retry_limit:
             raise e
@@ -1017,7 +1032,12 @@ class Agent(BaseAgent):
             Output of the agent
 
         Raises:
-            TimeoutError: If execution exceeds the maximum execution time.
+            TimeoutError: If execution exceeds the maximum execution time. The
+                error is raised at the limit without waiting for the task's
+                work: that work keeps running in a background thread until it
+                ends by itself, and its result is discarded. It asks nothing
+                more on the console, starts no new call on an agent, and a
+                later call on this agent builds an executor of its own.
             ValueError: If the max execution time is not a positive integer.
             RuntimeError: If the agent execution fails for other reasons.
         """
@@ -1029,6 +1049,19 @@ class Agent(BaseAgent):
             exit_spreadsheet_scope(scope)
 
     def _execute_task(
+        self,
+        task: Task,
+        context: str | None,
+        tools: list[BaseTool] | None,
+        spreadsheets: SpreadsheetInputs,
+    ) -> Any:
+        token = self._enter_execution(task)
+        try:
+            return self._execute_task_in_execution(task, context, tools, spreadsheets)
+        finally:
+            close_execution(token)
+
+    def _execute_task_in_execution(
         self,
         task: Task,
         context: str | None,
@@ -1087,6 +1120,35 @@ class Agent(BaseAgent):
 
         return self._finalize_task_execution(task, result)
 
+    def _enter_execution(self, task: Task) -> contextvars.Token[ExecutionHolder | None]:
+        """Open this call's execution holder and claim the agent's executor.
+
+        A call made inside work whose own call has timed out is refused before
+        it touches the agent. An executor (and its tools handler) last taken by
+        such work is left to that work, and this call builds its own.
+
+        Returns:
+            The token that closes the holder.
+
+        Raises:
+            TimeoutError: The call runs inside work whose call has timed out.
+        """
+        if is_abandoned():
+            raise TimeoutError(
+                f"Task '{task.description}' was not started: the call it runs "
+                "inside has timed out."
+            )
+        holder, token = open_execution(str(task.description))
+        previous = self._executor_taken_by
+        if previous is not None and previous.abandoned():
+            self.agent_executor = None
+            old_handler = self.tools_handler
+            self.tools_handler = ToolsHandler(
+                cache=old_handler.cache if old_handler is not None else None
+            )
+        self._executor_taken_by = holder
+        return token
+
     def _execute_with_timeout(self, task_prompt: str, task: Task, timeout: int) -> Any:
         """Execute a task with a timeout.
 
@@ -1103,7 +1165,10 @@ class Agent(BaseAgent):
             RuntimeError: If execution fails for other reasons.
         """
         ctx = contextvars.copy_context()
-        with concurrent.futures.ThreadPoolExecutor() as executor:
+        # Not a `with` block: leaving one joins the worker, so the caller would
+        # wait for work that has outlived its limit.
+        executor = concurrent.futures.ThreadPoolExecutor()
+        try:
             future = executor.submit(
                 ctx.run,
                 self._execute_without_timeout,
@@ -1115,6 +1180,7 @@ class Agent(BaseAgent):
                 return future.result(timeout=timeout)
             except concurrent.futures.TimeoutError as e:
                 future.cancel()
+                flag_execution(current_execution())
                 raise TimeoutError(
                     f"Task '{task.description}' execution timed out after {timeout} seconds. Consider increasing max_execution_time or optimizing the task."
                 ) from e
@@ -1126,6 +1192,8 @@ class Agent(BaseAgent):
             except Exception as e:
                 future.cancel()
                 raise RuntimeError(f"Task execution failed: {e!s}") from e
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _execute_without_timeout(self, task_prompt: str, task: Task) -> Any:
         """Execute a task without a timeout.
@@ -1195,6 +1263,21 @@ class Agent(BaseAgent):
         tools: list[BaseTool] | None,
         spreadsheets: SpreadsheetInputs,
     ) -> Any:
+        token = self._enter_execution(task)
+        try:
+            return await self._aexecute_task_in_execution(
+                task, context, tools, spreadsheets
+            )
+        finally:
+            close_execution(token)
+
+    async def _aexecute_task_in_execution(
+        self,
+        task: Task,
+        context: str | None,
+        tools: list[BaseTool] | None,
+        spreadsheets: SpreadsheetInputs,
+    ) -> Any:
         task_prompt = self._prepare_task_execution(task, context)
 
         knowledge_config = get_knowledge_config(self)
@@ -1257,12 +1340,18 @@ class Agent(BaseAgent):
             TimeoutError: If execution exceeds the timeout.
             RuntimeError: If execution fails for other reasons.
         """
+        holder = current_execution()
+        if holder is not None:
+            # A console read cancelled at this deadline flags the holder
+            # itself, before it leaves (see console_input).
+            holder.deadline = asyncio.get_running_loop().time() + timeout
         try:
             return await asyncio.wait_for(
                 self._aexecute_without_timeout(task_prompt, task),
                 timeout=timeout,
             )
         except asyncio.TimeoutError as e:
+            flag_execution(holder)
             raise TimeoutError(
                 f"Task '{task.description}' execution timed out after {timeout} seconds. "
                 "Consider increasing max_execution_time or optimizing the task."

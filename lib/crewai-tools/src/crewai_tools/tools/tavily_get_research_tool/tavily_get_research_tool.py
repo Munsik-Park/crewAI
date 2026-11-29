@@ -62,7 +62,7 @@ class TavilyGetResearchTool(BaseTool):
             try:
                 import subprocess
 
-                import click
+                from crewai.core.providers.console_input import confirm
             except ImportError as e:
                 raise ImportError(
                     "The 'tavily-python' package is required. 'click' and "
@@ -72,7 +72,7 @@ class TavilyGetResearchTool(BaseTool):
                     "'click' and 'subprocess' are available."
                 ) from e
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'tavily-python' package, which is required "
                 "for TavilyGetResearchTool. Would you like to install it?"
             ):

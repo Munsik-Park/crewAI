@@ -29,6 +29,7 @@ from pydantic import (
 from pydantic_core import CoreSchema, core_schema
 from typing_extensions import TypeIs
 
+from crewai.core.abandoned_work import is_abandoned
 from crewai.tools.structured_tool import (
     CrewStructuredTool,
     _deserialize_schema,
@@ -347,7 +348,10 @@ class BaseTool(BaseModel, ABC):
                     ),
                     reason=ToolFailureReason.USAGE_LIMIT,
                 )
-            self.current_usage_count += 1
+            # A use by work whose agent call has timed out is not counted on
+            # this shared object; the call's own structured tool counts it.
+            if not is_abandoned():
+                self.current_usage_count += 1
             return None
 
     def run(

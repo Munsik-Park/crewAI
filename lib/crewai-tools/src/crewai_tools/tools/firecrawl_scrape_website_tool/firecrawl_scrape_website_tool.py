@@ -86,9 +86,9 @@ class FirecrawlScrapeWebsiteTool(BaseTool):
         try:
             from firecrawl import FirecrawlApp
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'firecrawl-py' package. Would you like to install it?"
             ):
                 import subprocess

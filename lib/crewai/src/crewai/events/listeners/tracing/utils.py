@@ -30,6 +30,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from crewai.core.abandoned_work import is_abandoned
+from crewai.core.providers.console_input import console_prompt, routed_input
 from crewai.utilities.serialization import to_serializable
 
 
@@ -558,6 +560,9 @@ def prompt_user_for_trace_viewing(
     if not _prompt_can_be_shown():
         return False
 
+    if is_abandoned():
+        return False
+
     try:
         import threading
 
@@ -585,39 +590,42 @@ def prompt_user_for_trace_viewing(
             border_style="cyan",
             padding=(1, 2),
         )
-        console.print("\n")
-        console.print(panel)
+        with console_prompt():
+            console.print("\n")
+            console.print(panel)
 
-        question = (
-            "Share this execution trace with CrewAI?"
-            if sharing
-            else "Would you like to view your execution traces?"
-        )
-        prompt_text = click.style(
-            f"{question} [y/N] ({timeout_seconds}s timeout): ",
-            fg="white",
-            bold=True,
-        )
-        click.echo(prompt_text, nl=False)
+            question = (
+                "Share this execution trace with CrewAI?"
+                if sharing
+                else "Would you like to view your execution traces?"
+            )
+            prompt_text = click.style(
+                f"{question} [y/N] ({timeout_seconds}s timeout): ",
+                fg="white",
+                bold=True,
+            )
+            click.echo(prompt_text, nl=False)
 
-        result = [False]
+            result = [False]
 
-        def get_input() -> None:
-            try:
-                response = input().strip().lower()
-                result[0] = response in ["y", "yes"]
-            except (EOFError, KeyboardInterrupt, OSError, LookupError):
-                result[0] = False
+            def get_input() -> None:
+                try:
+                    response = routed_input().strip().lower()
+                    result[0] = response in ["y", "yes"]
+                except (EOFError, KeyboardInterrupt, OSError, LookupError):
+                    result[0] = False
 
-        ctx = contextvars.copy_context()
-        input_thread = threading.Thread(target=ctx.run, args=(get_input,), daemon=True)
-        input_thread.start()
-        input_thread.join(timeout=timeout_seconds)
+            ctx = contextvars.copy_context()
+            input_thread = threading.Thread(
+                target=ctx.run, args=(get_input,), daemon=True
+            )
+            input_thread.start()
+            input_thread.join(timeout=timeout_seconds)
 
-        if input_thread.is_alive():
-            return False
+            if input_thread.is_alive():
+                return False
 
-        return result[0]
+            return result[0]
 
     except Exception:
         return False

@@ -21,6 +21,7 @@ from pydantic import (
 )
 from typing_extensions import Self
 
+from crewai.core.abandoned_work import is_abandoned
 from crewai.tools.tool_failure import ToolFailure, ToolFailurePolicy
 from crewai.utilities.logger import Logger
 from crewai.utilities.pydantic_schema_utils import (
@@ -456,7 +457,9 @@ class CrewStructuredTool(BaseModel):
     def _increment_usage_count(self) -> None:
         """Increment the usage count."""
         self.current_usage_count += 1
-        if self._original_tool is not None:
+        # A use by work whose agent call has timed out counts for that call
+        # only, not on the tool object later calls share.
+        if self._original_tool is not None and not is_abandoned():
             self._original_tool.current_usage_count = self.current_usage_count
 
     @property

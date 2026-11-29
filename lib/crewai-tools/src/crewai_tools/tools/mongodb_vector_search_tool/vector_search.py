@@ -108,9 +108,9 @@ class MongoDBVectorSearchTool(BaseTool):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         if not MONGODB_AVAILABLE:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'mongodb' crewai tool. Would you like to install it?"
             ):
                 import subprocess

@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar, Token
-import sys
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from crewai.core.abandoned_work import is_abandoned
+from crewai.core.providers.console_input import (
+    ConsoleReadWithdrawnError,
+    console_prompt,
+    flag_if_deadline_passed,
+    routed_input,
+    routed_input_async,
+)
 
 
 if TYPE_CHECKING:
@@ -181,6 +189,9 @@ class SyncHumanInputProvider(HumanInputProvider):
         """
         feedback = self._prompt_input(context.crew)
 
+        if is_abandoned():
+            return formatted_answer
+
         if context._is_training_mode():
             return self._handle_training_feedback(formatted_answer, feedback, context)
 
@@ -201,6 +212,9 @@ class SyncHumanInputProvider(HumanInputProvider):
             The final answer after feedback processing.
         """
         feedback = await self._prompt_input_async(context.crew)
+
+        if is_abandoned():
+            return formatted_answer
 
         if context._is_training_mode():
             return await self._handle_training_feedback_async(
@@ -323,12 +337,16 @@ class SyncHumanInputProvider(HumanInputProvider):
             crew: The crew instance for context.
 
         Returns:
-            User input string from terminal.
+            User input string from terminal. Empty when the request belongs
+            to work whose call has timed out: nothing is shown or read then.
         """
         from rich.panel import Panel
         from rich.text import Text
 
         from crewai.events.event_listener import event_listener
+
+        if is_abandoned():
+            return ""
 
         formatter = event_listener.formatter
         formatter.pause_live_updates()
@@ -359,9 +377,12 @@ class SyncHumanInputProvider(HumanInputProvider):
                 border_style="yellow",
                 padding=(1, 2),
             )
-            formatter.console.print(prompt_panel)
-
-            response = input()
+            with console_prompt():
+                formatter.console.print(prompt_panel)
+                try:
+                    response = routed_input()
+                except ConsoleReadWithdrawnError:
+                    return ""
             if response.strip() != "":
                 formatter.console.print("\n[cyan]Processing your feedback...[/cyan]")
             return response
@@ -376,12 +397,16 @@ class SyncHumanInputProvider(HumanInputProvider):
             crew: The crew instance for context.
 
         Returns:
-            User input string from terminal.
+            User input string from terminal. Empty when the request belongs
+            to work whose call has timed out: nothing is shown or read then.
         """
         from rich.panel import Panel
         from rich.text import Text
 
         from crewai.events.event_listener import event_listener
+
+        if is_abandoned():
+            return ""
 
         formatter = event_listener.formatter
         formatter.pause_live_updates()
@@ -412,9 +437,15 @@ class SyncHumanInputProvider(HumanInputProvider):
                 border_style="yellow",
                 padding=(1, 2),
             )
-            formatter.console.print(prompt_panel)
-
-            response = await _async_readline()
+            with console_prompt():
+                formatter.console.print(prompt_panel)
+                try:
+                    response = await _async_readline()
+                except ConsoleReadWithdrawnError:
+                    return ""
+                except asyncio.CancelledError:
+                    flag_if_deadline_passed()
+                    raise
             if response.strip() != "":
                 formatter.console.print("\n[cyan]Processing your feedback...[/cyan]")
             return response
@@ -431,15 +462,7 @@ async def _async_readline() -> str:
     Returns:
         The line read from stdin, with trailing newline stripped.
     """
-    loop = asyncio.get_running_loop()
-    try:
-        reader = asyncio.StreamReader()
-        protocol = asyncio.StreamReaderProtocol(reader)
-        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
-        raw = await reader.readline()
-        return raw.decode().rstrip("\n")
-    except (OSError, NotImplementedError, ValueError):
-        return await asyncio.to_thread(input)
+    return await routed_input_async()
 
 
 _provider: ContextVar[HumanInputProvider | None] = ContextVar(

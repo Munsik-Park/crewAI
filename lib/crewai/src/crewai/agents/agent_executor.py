@@ -31,6 +31,7 @@ from crewai.agents.parser import (
     AgentFinish,
     OutputParserError,
 )
+from crewai.core.abandoned_work import is_abandoned
 from crewai.core.providers.human_input import (
     AsyncExecutorContext,
     ExecutorContext,
@@ -3559,6 +3560,10 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
         Returns:
             Final answer after feedback.
         """
+        if is_abandoned():
+            # The call this work belongs to has timed out: nobody is asked.
+            self._complete_feedback(formatted_answer)
+            return formatted_answer
         self.messages = self.state.messages
         provider = get_provider()
         final_answer = provider.handle_feedback(
@@ -3578,6 +3583,10 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
         Returns:
             Final answer after feedback.
         """
+        if is_abandoned():
+            # The call this work belongs to has timed out: nobody is asked.
+            self._complete_feedback(formatted_answer)
+            return formatted_answer
         self.messages = self.state.messages
         provider = get_provider()
         final_answer = await provider.handle_feedback_async(

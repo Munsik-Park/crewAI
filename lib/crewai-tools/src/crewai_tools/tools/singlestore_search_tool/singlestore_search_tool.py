@@ -188,9 +188,9 @@ class SingleStoreSearchTool(BaseTool):
         if tables is None:
             tables = []
         if not SINGLSTORE_AVAILABLE:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'singlestore' package. Would you like to install it?"
             ):
                 import subprocess

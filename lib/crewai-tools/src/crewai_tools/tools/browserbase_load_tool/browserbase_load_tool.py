@@ -52,9 +52,9 @@ class BrowserbaseLoadTool(BaseTool):
         try:
             from browserbase import Browserbase
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "`browserbase` package not found, would you like to install it?"
             ):
                 import subprocess

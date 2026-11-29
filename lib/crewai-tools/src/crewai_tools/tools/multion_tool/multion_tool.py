@@ -37,9 +37,9 @@ class MultiOnTool(BaseTool):
         try:
             from multion.client import MultiOn
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'multion' package. Would you like to install it?"
             ):
                 subprocess.run(["uv", "add", "multion"], check=True)  # noqa: S607

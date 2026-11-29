@@ -6,6 +6,7 @@ import webbrowser
 from rich.console import Console
 from rich.panel import Panel
 
+from crewai.core.abandoned_work import is_abandoned
 from crewai.events.listeners.tracing.trace_batch_manager import TraceBatchManager
 from crewai.events.listeners.tracing.utils import (
     mark_first_execution_completed,
@@ -47,6 +48,9 @@ class FirstTimeTraceHandler:
     def handle_execution_completion(self) -> None:
         """Handle the completion flow as shown in your diagram."""
         if not self.is_first_time or not self.collected_events:
+            return
+        if is_abandoned():
+            # Work whose agent call timed out asks nobody and records nothing.
             return
 
         try:

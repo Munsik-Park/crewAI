@@ -3,7 +3,7 @@ import os
 import subprocess
 from typing import Any
 
-import click
+from crewai.core.providers.console_input import confirm
 
 
 try:
@@ -93,7 +93,7 @@ class WeaviateVectorSearchTool(BaseTool):
                 )
             self.headers = {"X-OpenAI-Api-Key": openai_api_key}
         else:
-            if click.confirm(
+            if confirm(
                 "You are missing the 'weaviate-client' package. Would you like to install it?"
             ):
                 subprocess.run(["uv", "pip", "install", "weaviate-client"], check=True)  # noqa: S607

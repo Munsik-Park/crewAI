@@ -81,13 +81,27 @@ class ConsoleProvider:
 
         Returns:
             The user's feedback as a string, or empty string if skipped.
+
+        Raises:
+            AbandonedWorkError: The review belongs to work whose agent call
+                has timed out; nothing is shown or read.
         """
+        from crewai.core.abandoned_work import AbandonedWorkError, is_abandoned
+        from crewai.core.providers.console_input import (
+            ABANDONED_REASON,
+            ConsoleReadWithdrawnError,
+            console_prompt,
+            routed_input,
+        )
         from crewai.events.event_bus import crewai_event_bus
         from crewai.events.event_listener import event_listener
         from crewai.events.types.flow_events import (
             HumanFeedbackReceivedEvent,
             HumanFeedbackRequestedEvent,
         )
+
+        if is_abandoned():
+            raise AbandonedWorkError(ABANDONED_REASON)
 
         crewai_event_bus.emit(
             flow,
@@ -107,19 +121,23 @@ class ConsoleProvider:
         try:
             console = formatter.console
 
-            if self.verbose:
-                console.print("\n" + "═" * 50, style="bold cyan")
-                console.print("  OUTPUT FOR REVIEW", style="bold cyan")
-                console.print("═" * 50 + "\n", style="bold cyan")
-                console.print(context.method_output)
-                console.print("\n" + "═" * 50 + "\n", style="bold cyan")
+            with console_prompt():
+                if self.verbose:
+                    console.print("\n" + "═" * 50, style="bold cyan")
+                    console.print("  OUTPUT FOR REVIEW", style="bold cyan")
+                    console.print("═" * 50 + "\n", style="bold cyan")
+                    console.print(context.method_output)
+                    console.print("\n" + "═" * 50 + "\n", style="bold cyan")
 
-            console.print(context.message, style="yellow")
-            console.print(
-                "(Press Enter to skip, or type your feedback)\n", style="cyan"
-            )
+                console.print(context.message, style="yellow")
+                console.print(
+                    "(Press Enter to skip, or type your feedback)\n", style="cyan"
+                )
 
-            feedback = input("Your feedback: ").strip()
+                try:
+                    feedback = routed_input("Your feedback: ").strip()
+                except ConsoleReadWithdrawnError:
+                    raise AbandonedWorkError(ABANDONED_REASON) from None
 
             crewai_event_bus.emit(
                 flow,
@@ -159,10 +177,20 @@ class ConsoleProvider:
 
         Returns:
             The user's input as a stripped string. Returns empty string
-            if user presses Enter without input. Never returns None
-            (console input is always available).
+            if user presses Enter without input. Returns None only when the
+            question belongs to work whose agent call has timed out: nothing
+            is shown or read then.
         """
+        from crewai.core.abandoned_work import is_abandoned
+        from crewai.core.providers.console_input import (
+            ConsoleReadWithdrawnError,
+            console_prompt,
+            routed_input,
+        )
         from crewai.events.event_listener import event_listener
+
+        if is_abandoned():
+            return None
 
         formatter = event_listener.formatter
         formatter.pause_live_updates()
@@ -170,14 +198,18 @@ class ConsoleProvider:
         try:
             console = formatter.console
 
-            if self.verbose:
-                console.print()
-                console.print(message, style="yellow")
-                console.print()
+            with console_prompt():
+                try:
+                    if self.verbose:
+                        console.print()
+                        console.print(message, style="yellow")
+                        console.print()
 
-                response = input(">>> ").strip()
-            else:
-                response = input(f"{message} ").strip()
+                        response = routed_input(">>> ").strip()
+                    else:
+                        response = routed_input(f"{message} ").strip()
+                except ConsoleReadWithdrawnError:
+                    return None
 
             # Add line break after input so formatter output starts clean
             console.print()

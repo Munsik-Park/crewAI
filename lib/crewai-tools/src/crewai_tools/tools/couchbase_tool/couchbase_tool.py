@@ -167,9 +167,9 @@ class CouchbaseFTSVectorSearchTool(BaseTool):
             self._check_scope_and_collection_exists()
             self._check_index_exists()
         else:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "The 'couchbase' package is required to use the CouchbaseFTSVectorSearchTool. "
                 "Would you like to install it?"
             ):

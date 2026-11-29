@@ -99,9 +99,9 @@ class SpiderTool(BaseTool):
             from spider import Spider
 
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'spider-client' package. Would you like to install it?"
             ):
                 subprocess.run(["uv", "pip", "install", "spider-client"], check=True)  # noqa: S607
