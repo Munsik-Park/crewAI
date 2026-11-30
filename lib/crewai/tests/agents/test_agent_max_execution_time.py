@@ -9,7 +9,9 @@ clears that call's last used tool and failure record. A kickoff the timed-out
 work runs keeps off a later call on its agent, and one it would start after
 the timeout is refused. A kickoff inside an execution, with or without a
 time limit, starts the agent's failure record and last used tool afresh when
-no other call on the agent is running; one outside any execution always does.
+no other call on the agent is running; one outside any execution always does,
+and after a timeout it runs its own repeated-tool-call check, not one the
+timed-out work goes on writing.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -1284,5 +1286,50 @@ def test_timed_out_call_preparing_leaves_a_later_calls_records(
             event.set()
         thread_b.join(HOLD)
         _wait_until(lambda: bool(bone))
+        time.sleep(0.5)
+        crewai_event_bus.flush()
+
+
+@pytest.mark.parametrize("entry", ["kickoff", "kickoff_async", "akickoff"])
+def test_kickoff_after_a_timeout_keeps_its_own_repeated_tool_call_check(
+    entry: str,
+) -> None:
+    """B's call times out while its tool blocks. A kickoff of B made outside
+    any execution then lets that work go on, waits until it has used
+    ``ok_tool``, and asks for ``ok_tool`` with the same arguments itself: the
+    kickoff's call runs, as its first use of the tool."""
+    release, runs = threading.Event(), Runs()
+    ok = CountedTool(name="ok_tool")
+
+    def k_first() -> str:
+        release.set()
+        assert _wait_until(lambda: llm.calls_for("BTASK") >= 3), (
+            "the timed-out work did not use ok_tool"
+        )
+        return _action("ok_tool")
+
+    llm = ScriptedLLM(
+        {
+            "BTASK": [_action("slow_tool"), _action("ok_tool"), _final("answer-B")],
+            "KTASK": [k_first, _final("answer-K")],
+        }
+    )
+    agent = _agent(llm, [BlockingTool(release=release, runs=runs), ok])
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "BTASK"))
+        assert runs.running(), "B's tool should still block when the kickoff starts"
+
+        assert current_execution() is None
+        if entry == "kickoff":
+            output = agent.kickoff("KTASK do it")
+        else:
+            output = asyncio.run(getattr(agent, entry)("KTASK do it"))
+
+        assert str(output) == "answer-K"
+        assert ok.ran == 2, "the kickoff's own ok_tool call did not run"
+    finally:
+        _settle(release, runs)
+        _wait_until(lambda: llm.calls_for("BTASK") >= 3)
         time.sleep(0.5)
         crewai_event_bus.flush()
