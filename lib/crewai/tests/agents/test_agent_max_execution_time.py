@@ -15,8 +15,10 @@ timed-out work goes on writing. A coworker call of the timed-out work that
 builds late takes nothing of the agent; a later call that starts before the
 deadline runs on an executor and tools handler of its own, and neither call's
 preparation clears the other's records; a build outside any execution leaves
-the executor a running call is on alone; and a kickoff does not resume an
-executor the timed-out work runs on.
+the executor a running call is on alone; a kickoff does not resume an
+executor the timed-out work runs on; and a later call on a coworker that a
+call of the timed-out work still runs on reports none of that call's tool
+failures as its own.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -1904,3 +1906,48 @@ def test_kickoff_does_not_resume_an_executor_timed_out_work_runs_on(
         _wait_until(lambda: llm.calls_for("BTASK") >= 2)
         time.sleep(0.5)
         crewai_event_bus.flush()
+
+
+@pytest.mark.parametrize("entry", ["execute_task", "aexecute_task"])
+def test_later_call_on_coworker_reports_none_of_a_timed_out_calls_failures(
+    entry: str,
+) -> None:
+    """A's call on coworker B (BONE) records a tool failure and then blocks in
+    a tool at A's deadline. A later call on B (LTASK), made while BONE still
+    blocks, fails nothing: afterwards B's ``last_tool_failures`` is empty."""
+    entered, release = threading.Event(), threading.Event()
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("fail_tool"), _action("hold_tool"), _final("answer-C")],
+            "LTASK": [_final("answer-L")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[FailingTool(), HoldTool(entered=entered, release=release)],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, LIMIT)
+    try:
+        work.start()
+        assert work.ended.wait(HOLD), "A's call did not end"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        assert entered.is_set(), "BONE should block in its tool at the deadline"
+        assert not work.bone, "BONE should still run"
+        assert [r.tool_name for r in coworker.last_tool_failures] == ["fail_tool"]
+
+        task = _task(coworker, "LTASK")
+        if entry == "execute_task":
+            result = coworker.execute_task(task)
+        else:
+            result = asyncio.run(coworker.aexecute_task(task))
+
+        assert result == "answer-L"
+        assert not work.bone, "BONE should still run after the later call"
+        assert coworker.last_tool_failures == []
+    finally:
+        _end_coworker_work(work, release)

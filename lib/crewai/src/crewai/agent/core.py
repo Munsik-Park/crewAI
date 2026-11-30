@@ -752,12 +752,12 @@ class Agent(BaseAgent):
     def _reset_call_records(self) -> None:
         """Clear the agent's tool failure record and last used tool for a new call.
 
-        Left as they are while another call on the agent is running: they are
-        that call's.
+        Left as they are while another call on the agent is running whose
+        work has not timed out: they are that call's.
         """
         holder = current_execution()
         with _executor_hand_off_lock:
-            if holder is not None and self._runs_another_call(holder):
+            if holder is not None and self._runs_another_live_call(holder):
                 return
             self.reset_tool_failures()
             if self.tools_handler:
@@ -1179,14 +1179,19 @@ class Agent(BaseAgent):
             self._running_calls.remove(holder)
         close_execution(token)
 
-    def _runs_another_call(self, holder: ExecutionHolder | None) -> bool:
+    def _runs_another_live_call(self, holder: ExecutionHolder | None) -> bool:
         """Whether a call on this agent is running that the work of ``holder``
-        is not part of. Call with ``_executor_hand_off_lock`` held."""
+        is not part of and whose own work has not timed out. Call with
+        ``_executor_hand_off_lock`` held."""
         own: list[ExecutionHolder] = []
         while holder is not None:
             own.append(holder)
             holder = holder.parent
-        return any(all(call is not h for h in own) for call in self._running_calls)
+        return any(
+            all(call is not h for h in own)
+            and not (isinstance(call, ExecutionHolder) and call.abandoned())
+            for call in self._running_calls
+        )
 
     def _executor_held_by_another_call(self, holder: ExecutionHolder | None) -> bool:
         """Whether the agent's executor was last taken by a call that is still
@@ -1962,14 +1967,14 @@ class Agent(BaseAgent):
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
         # A kickoff starts the agent's records afresh and runs on a tools
         # handler of its own. One inside an execution leaves the records alone
-        # while another call on the agent is running: they are then that
-        # call's. It resumes the agent's executor only when no other running
-        # call is on it.
+        # while another call on the agent is running whose work has not timed
+        # out: they are then that call's. It resumes the agent's executor only
+        # when no other running call is on it.
         holder = current_execution()
         in_execution = holder is not None
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
-            if not in_execution or not self._runs_another_call(holder):
+            if not in_execution or not self._runs_another_live_call(holder):
                 self.reset_tool_failures()
 
                 if self.tools_handler:
