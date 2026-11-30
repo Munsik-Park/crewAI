@@ -1905,28 +1905,44 @@ class Agent(BaseAgent):
         """
         if spreadsheets is None:
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
-        # A kickoff whose enclosing call has timed out since it started leaves
-        # these to the calls that hold the agent now.
-        if not is_abandoned():
+        # A kickoff inside an execution may become part of timed-out work, so
+        # it leaves the agent's records and tools handler to the other calls
+        # on the agent and runs on a handler of its own.
+        in_execution = current_execution() is not None
+        if not in_execution:
             self.reset_tool_failures()
 
             if self.tools_handler:
                 self.tools_handler.last_used_tool = None
+        tools_handler = (
+            self._fresh_tools_handler() if in_execution else self.tools_handler
+        )
 
+        # Work that has timed out keeps the tools it resolves to its own run.
+        abandoned = is_abandoned()
+        own_tools: list[BaseTool] = []
         if self.apps:
             platform_tools = self.get_platform_tools(self.apps)
             if platform_tools:
-                if self.tools is None:
-                    self.tools = []
-                self.tools.extend(platform_tools)
+                if abandoned:
+                    own_tools.extend(platform_tools)
+                else:
+                    if self.tools is None:
+                        self.tools = []
+                    self.tools.extend(platform_tools)
         if self.mcps:
             mcps = self.get_mcp_tools(self.mcps)
             if mcps:
-                if self.tools is None:
-                    self.tools = []
-                self.tools.extend(mcps)
+                if abandoned:
+                    own_tools.extend(mcps)
+                else:
+                    if self.tools is None:
+                        self.tools = []
+                    self.tools.extend(mcps)
 
-        raw_tools = with_spreadsheet_tools(list(self.tools or []), spreadsheets)
+        raw_tools = with_spreadsheet_tools(
+            [*(self.tools or []), *own_tools], spreadsheets
+        )
 
         agent_memory = getattr(self, "memory", None)
         if agent_memory is not None:
@@ -1967,7 +1983,7 @@ class Agent(BaseAgent):
             executor.prompt = prompt
             executor.response_model = response_format
             executor.stop_words = stop_words
-            executor.tools_handler = self.tools_handler
+            executor.tools_handler = tools_handler
             executor.step_callback = self.step_callback
             executor.function_calling_llm = cast(
                 BaseLLM | None, self.function_calling_llm
@@ -1986,7 +2002,7 @@ class Agent(BaseAgent):
                 tools_names=get_tool_names(parsed_tools),
                 stop_words=stop_words,
                 tools_description=render_text_description_and_args(parsed_tools),
-                tools_handler=self.tools_handler,
+                tools_handler=tools_handler,
                 original_tools=raw_tools,
                 step_callback=self.step_callback,
                 function_calling_llm=self.function_calling_llm,

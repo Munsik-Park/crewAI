@@ -4,7 +4,10 @@ tool uses held to its own call's ``max_usage_count``, an install question
 of the timed-out work beside a later call's human-feedback request, and a
 coworker call of the timed-out work still preparing when a later call on that
 coworker starts: it neither takes over that call's executor, nor gives back
-its tool budget, nor puts its knowledge query into that call's prompt.
+its tool budget, nor puts its knowledge query into that call's prompt, nor
+clears that call's last used tool and failure record. A kickoff the timed-out
+work runs keeps off a later call on its agent, and one it would start after
+the timeout is refused.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -13,6 +16,7 @@ started to end before it returns.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import os
 import sys
@@ -24,7 +28,12 @@ from typing import Any
 from crewai import Agent, Task
 import crewai.agent.core as agent_core
 from crewai.agent.utils import handle_knowledge_retrieval
-from crewai.core.abandoned_work import close_execution, flag_execution, open_execution
+from crewai.core.abandoned_work import (
+    close_execution,
+    current_execution,
+    flag_execution,
+    open_execution,
+)
 from crewai.core.providers import console_input
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.event_context import _event_id_stack, get_last_event_id
@@ -34,7 +43,10 @@ from crewai.events.types.agent_events import (
 )
 from crewai.events.types.tool_usage_events import ToolUsageFinishedEvent
 from crewai.llms.base_llm import BaseLLM
+from crewai.mcp.config import MCPServerStdio
 from crewai.tools import BaseTool
+from crewai.tools.tool_calling import ToolCalling
+from crewai.tools.tool_failure import ToolFailure
 import pytest
 
 
@@ -758,4 +770,387 @@ def test_later_call_prompt_holds_only_its_own_knowledge_query(
         bone_done.set()
         thread_bone.join(HOLD)
         thread_btwo.join(HOLD)
+        crewai_event_bus.flush()
+
+
+class FailingTool(BaseTool):
+    """Reports a failure; counts its runs."""
+
+    name: str = "fail_tool"
+    description: str = "Reports a failure."
+    ran: int = 0
+
+    def _run(self) -> Any:
+        self.ran += 1
+        return ToolFailure(message="FAILED-ONCE")
+
+
+def _last_used(agent: Agent) -> str | None:
+    handler = agent.tools_handler
+    return getattr(handler.last_used_tool if handler else None, "tool_name", None)
+
+
+def _failed_tools(agent: Agent) -> list[str]:
+    """The tools named in the agent's own failure record, which
+    ``last_tool_failures`` reads outside an execution."""
+    return [record.tool_name for record in agent._tool_failures]
+
+
+_STDIO_SERVER = """\
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("ping")
+
+
+@server.tool()
+def ping() -> str:
+    \"\"\"Returns pong.\"\"\"
+    return "pong"
+
+
+server.run()
+"""
+
+
+@pytest.mark.parametrize("form", ["in_flight", "late_preparation", "live_preparation"])
+def test_kickoff_running_in_timed_out_work_keeps_off_a_later_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, form: str
+) -> None:
+    """A's tool kicks off agent C, and the kickoff goes on after A's
+    ``TimeoutError``. A later call on C (CTWO) uses ``ok_tool``, waits while
+    the kickoff uses ``other_tool``, then asks for ``ok_tool`` again with the
+    same arguments: CTWO's repeated-tool-call check still stops it, and CTWO
+    returns its own answer.
+
+    - in_flight: the kickoff has prepared before A's deadline.
+    - late_preparation: the kickoff, with platform apps and an MCP server, is
+      held before its preparation until CTWO has used its tool; the tools it
+      resolves stay out of ``C.tools``.
+    - live_preparation: CTWO starts after the kickoff, which then prepares
+      before A's deadline; CTWO's last used tool and recorded failure stay on
+      C.
+    """
+    live = form == "live_preparation"
+    read_started, read_go = threading.Event(), threading.Event()
+    k_asked, k_go = threading.Event(), threading.Event()
+    ctwo_between, ctwo_go = threading.Event(), threading.Event()
+    read = agent_core.read_spreadsheet_inputs
+
+    def held_read(text: str) -> Any:
+        if form != "in_flight" and "KTASK" in text:
+            read_started.set()
+            read_go.wait(HOLD)
+        return read(text)
+
+    monkeypatch.setattr(agent_core, "read_spreadsheet_inputs", held_read)
+
+    a_out: list[Any] = []
+    at_preparation: dict[str, Any] = {}
+
+    def k_first() -> str:
+        at_preparation["a_running"] = not a_out
+        at_preparation["last_used"] = _last_used(coworker)
+        at_preparation["failed"] = _failed_tools(coworker)
+        k_asked.set()
+        k_go.wait(HOLD)
+        return _action("other_tool")
+
+    def ctwo_mid() -> str:
+        ctwo_between.set()
+        ctwo_go.wait(HOLD)
+        return _action("ok_tool")
+
+    ok, other, failing = (
+        CountedTool(name="ok_tool"),
+        CountedTool(name="other_tool"),
+        FailingTool(),
+    )
+    ctwo_script: list[Any] = [_action("ok_tool"), ctwo_mid, _final("answer-CTWO")]
+    if live:
+        ctwo_script.insert(0, _action("fail_tool"))
+    c_llm = ScriptedLLM(
+        {
+            "KTASK": [k_first, _action("other_tool"), _final("answer-K")],
+            "CTWO": ctwo_script,
+        }
+    )
+    resolved: dict[str, Any] = {}
+    if form == "late_preparation":
+        server = tmp_path / "stdio_server.py"
+        server.write_text(_STDIO_SERVER)
+        resolved = {
+            "apps": ["someapp"],
+            "mcps": [MCPServerStdio(command=sys.executable, args=[str(server)])],
+        }
+    coworker = Agent(
+        role="c",
+        goal="g",
+        backstory="b",
+        llm=c_llm,
+        tools=[ok, other, failing] if live else [ok, other],
+        cache=False,
+        verbose=False,
+        **resolved,
+    )
+    if resolved:
+
+        class AppTool(BaseTool):
+            name: str = "app_tool"
+            description: str = "Stands in for a platform app's tool."
+
+            def _run(self) -> str:
+                return "APP"
+
+        platform_tools = Agent.get_platform_tools
+
+        def get_platform_tools(self: Agent, apps: list[Any]) -> list[BaseTool]:
+            if self is coworker:
+                return [AppTool()]
+            return platform_tools(self, apps)
+
+        monkeypatch.setattr(Agent, "get_platform_tools", get_platform_tools)
+    tool_names = [t.name for t in coworker.tools or []]
+
+    kick: dict[str, Any] = {}
+
+    class KickOff(BaseTool):
+        name: str = "kick_off_c"
+        description: str = "Kicks off C."
+
+        def _run(self) -> str:
+            try:
+                kick["result"] = str(coworker.kickoff("KTASK do it"))
+            except BaseException as e:
+                kick["raised"] = e
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("kick_off_c"), _final("answer-A")]})
+    agent = _agent(a_llm, [KickOff()])
+    if live:
+        agent.max_execution_time = 3
+
+    def run_a() -> None:
+        try:
+            a_out.append(agent.execute_task(_task(agent, "ATASK")))
+        except BaseException as e:
+            a_out.append(e)
+
+    ctwo: dict[str, Any] = {}
+
+    def run_ctwo() -> None:
+        try:
+            ctwo["result"] = coworker.execute_task(_task(coworker, "CTWO"))
+        except BaseException as e:
+            ctwo["raised"] = e
+
+    thread_a = threading.Thread(target=run_a, daemon=True)
+    thread_ctwo = threading.Thread(target=run_ctwo, daemon=True)
+    try:
+        if live:
+            thread_a.start()
+            assert read_started.wait(HOLD), "the kickoff did not start"
+            thread_ctwo.start()
+            assert ctwo_between.wait(HOLD), "CTWO did not use its tools"
+            assert _failed_tools(coworker) == ["fail_tool"]
+            read_go.set()
+            assert k_asked.wait(HOLD), "the kickoff did not prepare"
+            assert at_preparation["a_running"], (
+                "A timed out before the kickoff prepared"
+            )
+            assert at_preparation["last_used"] == "ok_tool", at_preparation
+            assert at_preparation["failed"] == ["fail_tool"], at_preparation
+            thread_a.join(HOLD)
+            assert a_out and isinstance(a_out[0], TimeoutError), repr(a_out)
+        else:
+            run_a()
+            assert isinstance(a_out[0], TimeoutError), repr(a_out)
+            if form == "in_flight":
+                assert k_asked.is_set(), (
+                    "the kickoff should prepare before the deadline"
+                )
+            else:
+                assert read_started.is_set() and not k_asked.is_set()
+            thread_ctwo.start()
+            assert ctwo_between.wait(HOLD), "CTWO did not use its tool"
+            read_go.set()
+            k_go.set()
+            assert _wait_until(lambda: bool(kick)), "the kickoff did not end"
+            assert kick.get("result") == "answer-K", repr(kick)
+        ctwo_go.set()
+        thread_ctwo.join(HOLD)
+        k_go.set()
+        assert _wait_until(lambda: bool(kick)), "the kickoff did not end"
+
+        assert ctwo.get("result") == "answer-CTWO", repr(ctwo)
+        assert ok.ran == 1, "CTWO's repeated ok_tool call ran"
+        assert kick.get("result") == "answer-K", repr(kick)
+        assert other.ran == 1, "the kickoff's repeated other_tool call ran"
+        assert [t.name for t in coworker.tools or []] == tool_names
+    finally:
+        for event in (read_go, k_go, ctwo_go):
+            event.set()
+        thread_ctwo.join(HOLD)
+        if thread_a.is_alive():
+            thread_a.join(HOLD)
+        _wait_until(lambda: bool(kick) and a_llm.calls_for("ATASK") == 2)
+        time.sleep(0.5)
+        crewai_event_bus.flush()
+
+
+def _raised(call: Callable[[], Any]) -> BaseException | None:
+    try:
+        call()
+    except BaseException as e:
+        return e
+    return None
+
+
+def test_kickoff_started_in_timed_out_work_is_refused() -> None:
+    """A tool of A's call, once that call is flagged as timed out, starts a
+    kickoff on agent C, sync and async: each raises ``TimeoutError`` before C's
+    model is called, and C's last used tool and failure record are left."""
+    c_llm = ScriptedLLM({"KTASK": [_final("answer-K")]})
+    coworker = Agent(
+        role="c", goal="g", backstory="b", llm=c_llm, cache=False, verbose=False
+    )
+    marked = ToolCalling(tool_name="marked", arguments={})
+    assert coworker.tools_handler is not None
+    coworker.tools_handler.last_used_tool = marked
+    coworker._tool_failures.append("marked-failure")  # type: ignore[arg-type]
+    raised: list[Any] = []
+
+    class KickOffWhenTimedOut(BaseTool):
+        name: str = "kick_off_c"
+        description: str = "Kicks off C after A's call is flagged."
+
+        def _run(self) -> str:
+            flag_execution(current_execution())
+            raised.append(_raised(lambda: coworker.kickoff("KTASK do it")))
+            raised.append(
+                _raised(lambda: asyncio.run(coworker.kickoff_async("KTASK do it")))
+            )
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("kick_off_c"), _final("answer-A")]})
+    agent = Agent(
+        role="r",
+        goal="g",
+        backstory="b",
+        llm=a_llm,
+        tools=[KickOffWhenTimedOut()],
+        cache=False,
+        verbose=False,
+    )
+    try:
+        agent.execute_task(_task(agent, "ATASK"))
+
+        assert len(raised) == 2, repr(raised)
+        assert all(isinstance(e, TimeoutError) for e in raised), repr(raised)
+        assert c_llm.calls_for("KTASK") == 0
+        assert coworker.tools_handler.last_used_tool is marked
+        assert coworker._tool_failures == ["marked-failure"]
+    finally:
+        crewai_event_bus.flush()
+
+
+def test_timed_out_call_preparing_leaves_a_later_calls_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's call on coworker B (BONE) is held at the start of its preparation
+    at A's deadline. A later call on B (BTWO) records a tool failure, uses
+    ``ok_tool`` and waits; BONE then prepares; BTWO asks for ``ok_tool`` again
+    with the same arguments. BTWO's repeated call is stopped and B's failure
+    record still holds BTWO's failure."""
+    gate, held, bone_asked = threading.Event(), threading.Event(), threading.Event()
+    btwo_between, btwo_go = threading.Event(), threading.Event()
+    env_context = agent_core.get_env_context
+
+    def held_env_context() -> None:
+        holder = current_execution()
+        if holder is not None and holder.label.startswith("BONE"):
+            held.set()
+            gate.wait(HOLD)
+        return env_context()
+
+    monkeypatch.setattr(agent_core, "get_env_context", held_env_context)
+
+    def bone_reply() -> str:
+        bone_asked.set()
+        return _final("answer-BONE")
+
+    def btwo_mid() -> str:
+        btwo_between.set()
+        btwo_go.wait(HOLD)
+        return _action("ok_tool")
+
+    ok = CountedTool(name="ok_tool")
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [bone_reply],
+            "BTWO": [
+                _action("fail_tool"),
+                _action("ok_tool"),
+                btwo_mid,
+                _final("answer-BTWO"),
+            ],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[ok, FailingTool()],
+        cache=False,
+        verbose=False,
+    )
+    bone: dict[str, Any] = {}
+
+    class CallCoworker(BaseTool):
+        name: str = "call_coworker"
+        description: str = "Runs a call on the coworker."
+
+        def _run(self) -> str:
+            try:
+                bone["result"] = coworker.execute_task(_task(coworker, "BONE"))
+            except BaseException as e:
+                bone["raised"] = e
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("call_coworker"), _final("answer-A")]})
+    agent = _agent(a_llm, [CallCoworker()])
+    btwo: dict[str, Any] = {}
+
+    def run_btwo() -> None:
+        try:
+            btwo["result"] = coworker.execute_task(_task(coworker, "BTWO"))
+        except BaseException as e:
+            btwo["raised"] = e
+
+    thread_b = threading.Thread(target=run_btwo, daemon=True)
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "ATASK"))
+        assert held.is_set(), "BONE should be preparing at the deadline"
+
+        thread_b.start()
+        assert btwo_between.wait(HOLD), "BTWO did not use its tools"
+        assert _failed_tools(coworker) == ["fail_tool"]
+        gate.set()
+        assert bone_asked.wait(HOLD), "BONE did not prepare and reach its model call"
+        assert _last_used(coworker) == "ok_tool"
+        assert _failed_tools(coworker) == ["fail_tool"]
+        btwo_go.set()
+        thread_b.join(HOLD)
+
+        assert btwo.get("result") == "answer-BTWO", repr(btwo)
+        assert ok.ran == 1, "BTWO's repeated ok_tool call ran"
+        assert _wait_until(lambda: bool(bone)), "BONE did not end"
+        assert bone.get("result") == "answer-BONE", repr(bone)
+    finally:
+        for event in (gate, btwo_go):
+            event.set()
+        thread_b.join(HOLD)
+        _wait_until(lambda: bool(bone))
+        time.sleep(0.5)
         crewai_event_bus.flush()
