@@ -11,7 +11,12 @@ the timeout is refused. A kickoff inside an execution, with or without a
 time limit, starts the agent's failure record and last used tool afresh when
 no other call on the agent is running; one outside any execution always does,
 and after a timeout it runs its own repeated-tool-call check, not one the
-timed-out work goes on writing.
+timed-out work goes on writing. A coworker call of the timed-out work that
+builds late takes nothing of the agent; a later call that starts before the
+deadline runs on an executor and tools handler of its own, and neither call's
+preparation clears the other's records; a build outside any execution leaves
+the executor a running call is on alone; and a kickoff does not resume an
+executor the timed-out work runs on.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -29,9 +34,10 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from crewai import Agent, Task
+from crewai import Agent, Crew, Task
 import crewai.agent.core as agent_core
 from crewai.agent.utils import handle_knowledge_retrieval
+from crewai.agents.agent_executor import AgentExecutor
 from crewai.core.abandoned_work import (
     close_execution,
     current_execution,
@@ -1331,5 +1337,570 @@ def test_kickoff_after_a_timeout_keeps_its_own_repeated_tool_call_check(
     finally:
         _settle(release, runs)
         _wait_until(lambda: llm.calls_for("BTASK") >= 3)
+        time.sleep(0.5)
+        crewai_event_bus.flush()
+
+
+class HoldTool(BaseTool):
+    """Sets `entered`, then waits for `release` (at most HOLD seconds)."""
+
+    name: str = "hold_tool"
+    description: str = "Blocks until released."
+    entered: Any = None
+    release: Any = None
+
+    def _run(self) -> str:
+        self.entered.set()
+        self.release.wait(HOLD)
+        return "HELD"
+
+
+class _Invoked:
+    """The executor each run invokes first, by the task named in its input."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, names: list[str]) -> None:
+        self.executors: dict[str, AgentExecutor] = {}
+        self._names = names
+        self._lock = threading.Lock()
+        for method in ("invoke", "invoke_async", "ainvoke"):
+            original = getattr(AgentExecutor, method)
+            wrapper = (
+                self._async_wrapper(original)
+                if asyncio.iscoroutinefunction(original)
+                else self._wrapper(original)
+            )
+            monkeypatch.setattr(AgentExecutor, method, wrapper)
+
+    def _note(self, executor: AgentExecutor, inputs: dict[str, Any]) -> None:
+        text = str(inputs.get("input", ""))
+        with self._lock:
+            for name in self._names:
+                if f"{name} do it" in text:
+                    self.executors.setdefault(name, executor)
+
+    def _wrapper(self, original: Callable[..., Any]) -> Callable[..., Any]:
+        def invoke(executor: AgentExecutor, inputs: Any, *a: Any, **k: Any) -> Any:
+            self._note(executor, inputs)
+            return original(executor, inputs, *a, **k)
+
+        return invoke
+
+    def _async_wrapper(self, original: Callable[..., Any]) -> Callable[..., Any]:
+        async def invoke(
+            executor: AgentExecutor, inputs: Any, *a: Any, **k: Any
+        ) -> Any:
+            self._note(executor, inputs)
+            return await original(executor, inputs, *a, **k)
+
+        return invoke
+
+    def get(self, name: str) -> AgentExecutor | None:
+        with self._lock:
+            return self.executors.get(name)
+
+
+def _hold_preparation(monkeypatch: pytest.MonkeyPatch, label: str) -> Any:
+    """Hold the call whose holder is ``label`` at the start of its preparation
+    until ``gate`` is set; ``held`` is set once it waits."""
+    gate, held = threading.Event(), threading.Event()
+    env_context = agent_core.get_env_context
+
+    def held_env_context() -> None:
+        holder = current_execution()
+        if holder is not None and holder.label.startswith(label):
+            held.set()
+            gate.wait(HOLD)
+        return env_context()
+
+    monkeypatch.setattr(agent_core, "get_env_context", held_env_context)
+    return SimpleNamespace(gate=gate, held=held)
+
+
+def _a_calling_bone(
+    coworker: Agent, limit: int, bone_tools: list[BaseTool] | None = None
+) -> SimpleNamespace:
+    """A, with the given limit, runs a tool that calls ``coworker`` on BONE.
+    ``start()`` runs A in a thread; ``ended`` is set when A's call returns or
+    raises, with its outcome in ``a``; BONE's in ``bone``."""
+    bone: dict[str, Any] = {}
+    a: dict[str, Any] = {}
+    ended = threading.Event()
+
+    class CallCoworker(BaseTool):
+        name: str = "call_coworker"
+        description: str = "Runs a call on the coworker."
+
+        def _run(self) -> str:
+            try:
+                bone["result"] = coworker.execute_task(
+                    _task(coworker, "BONE"), tools=bone_tools
+                )
+            except BaseException as e:
+                bone["raised"] = e
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("call_coworker"), _final("answer-A")]})
+    agent = Agent(
+        role="a",
+        goal="g",
+        backstory="b",
+        llm=a_llm,
+        tools=[CallCoworker()],
+        max_execution_time=limit,
+        cache=False,
+        verbose=False,
+    )
+
+    def run_a() -> None:
+        try:
+            a["result"] = agent.execute_task(_task(agent, "ATASK"))
+        except BaseException as e:
+            a["raised"] = e
+        finally:
+            ended.set()
+
+    thread = threading.Thread(target=run_a, daemon=True)
+    return SimpleNamespace(
+        agent=agent, a=a, bone=bone, ended=ended, thread=thread, start=thread.start
+    )
+
+
+def _in_thread(call: Callable[[], Any]) -> tuple[threading.Thread, dict[str, Any]]:
+    out: dict[str, Any] = {}
+
+    def body() -> None:
+        try:
+            out["result"] = call()
+        except BaseException as e:
+            out["raised"] = e
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def _kick_off(agent: Agent, entry: str, message: str) -> Any:
+    if entry == "kickoff":
+        return agent.kickoff(message)
+    return asyncio.run(getattr(agent, entry)(message))
+
+
+def _end_coworker_work(work: SimpleNamespace, *events: threading.Event) -> None:
+    for event in events:
+        event.set()
+    work.ended.wait(HOLD + 4)
+    _wait_until(lambda: bool(work.bone), HOLD + 4)
+    time.sleep(0.5)
+    crewai_event_bus.flush()
+
+
+@pytest.mark.parametrize("entry", ["kickoff", "kickoff_async", "akickoff"])
+def test_timed_out_call_building_after_a_later_kickoff_takes_nothing_of_the_agent(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A's call on coworker B (BONE) is held at the start of its preparation
+    past A's deadline. A kickoff of B made outside any execution then lets
+    BONE build and use ``ok_tool``, and asks for ``ok_tool`` with the same
+    arguments itself: the kickoff's call runs, BONE ran on a tools handler
+    that is not the kickoff's, and BONE took neither B's executor nor its
+    record."""
+    hold = _hold_preparation(monkeypatch, "BONE")
+    invoked = _Invoked(monkeypatch, ["BONE", "KTASK"])
+    ok = CountedTool(name="ok_tool")
+    slot: dict[str, Any] = {}
+
+    def k_first() -> str:
+        hold.gate.set()
+        assert _wait_until(lambda: b_llm.calls_for("BONE") >= 2), (
+            "BONE did not build and use ok_tool"
+        )
+        slot["executor"] = coworker.agent_executor
+        slot["taken_by"] = coworker._executor_taken_by
+        return _action("ok_tool")
+
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("ok_tool"), _final("answer-BONE")],
+            "KTASK": [k_first, _final("answer-K")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[ok],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, LIMIT)
+    try:
+        work.start()
+        assert work.ended.wait(HOLD), "A's call did not return"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        assert hold.held.is_set(), "BONE should be preparing at the deadline"
+
+        assert current_execution() is None
+        output = _kick_off(coworker, entry, "KTASK do it")
+
+        assert str(output) == "answer-K"
+        assert ok.ran == 2, "the kickoff's own ok_tool call did not run"
+        bone_executor, k_executor = invoked.get("BONE"), invoked.get("KTASK")
+        assert bone_executor is not None and k_executor is not None
+        assert bone_executor.tools_handler is not k_executor.tools_handler
+        assert slot["executor"] is not bone_executor
+        assert not getattr(slot["taken_by"], "label", "").startswith("BONE")
+    finally:
+        _end_coworker_work(work, hold.gate)
+
+
+PRE_DEADLINE_LIMIT = 2
+
+
+@pytest.mark.parametrize("order", ["after_bone_built", "before_bone_builds"])
+def test_kickoff_started_before_the_deadline_keeps_its_own_tools_handler(
+    order: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A's call on coworker B (BONE) runs on B's executor. Before A's deadline
+    a kickoff of B made outside any execution starts, either after BONE has
+    built or while BONE is still preparing (BONE then builds before the
+    deadline). After the deadline BONE uses ``ok_tool``; the kickoff then asks
+    for ``ok_tool`` with the same arguments: its call runs, and it ran on a
+    tools handler that is not BONE's."""
+    hold = _hold_preparation(
+        monkeypatch, "BONE" if order == "before_bone_builds" else "no call"
+    )
+    invoked = _Invoked(monkeypatch, ["BONE", "KTASK"])
+    ok = CountedTool(name="ok_tool")
+    in_hold, release = threading.Event(), threading.Event()
+    k_started = threading.Event()
+
+    def k_first() -> str:
+        k_started.set()
+        assert _wait_until(lambda: b_llm.calls_for("BONE") >= 3, HOLD + 4), (
+            "BONE did not use ok_tool after the deadline"
+        )
+        return _action("ok_tool")
+
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("hold_tool"), _action("ok_tool"), _final("answer-BONE")],
+            "KTASK": [k_first, _final("answer-K")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[ok, HoldTool(entered=in_hold, release=release)],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, PRE_DEADLINE_LIMIT)
+    thread_k: threading.Thread | None = None
+    try:
+        work.start()
+        if order == "after_bone_built":
+            assert in_hold.wait(HOLD), "BONE did not build"
+            thread_k, k = _in_thread(lambda: coworker.kickoff("KTASK do it"))
+            assert k_started.wait(HOLD), "the kickoff did not start"
+        else:
+            assert hold.held.wait(HOLD), "BONE did not start preparing"
+            thread_k, k = _in_thread(lambda: coworker.kickoff("KTASK do it"))
+            assert k_started.wait(HOLD), "the kickoff did not start"
+            hold.gate.set()
+            assert in_hold.wait(HOLD), "BONE did not build"
+        assert not work.ended.is_set(), "the steps should come before the deadline"
+
+        assert work.ended.wait(HOLD), "A's call did not return"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        release.set()
+        thread_k.join(HOLD + 4)
+
+        assert str(k.get("result")) == "answer-K", repr(k)
+        assert ok.ran == 2, "the kickoff's own ok_tool call did not run"
+        bone_executor, k_executor = invoked.get("BONE"), invoked.get("KTASK")
+        assert bone_executor is not None and k_executor is not None
+        assert bone_executor.tools_handler is not k_executor.tools_handler
+    finally:
+        _end_coworker_work(work, hold.gate, release)
+        if thread_k is not None:
+            thread_k.join(HOLD)
+
+
+def test_later_call_started_before_the_deadline_runs_on_an_executor_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's call on coworker B (BONE) has built and blocks in a tool. Before
+    A's deadline a later call on B runs to its end: it returns its own
+    answer, BONE's executor still carries BONE's task, and B's last messages
+    are the later call's."""
+    invoked = _Invoked(monkeypatch, ["BONE", "LTASK"])
+    in_hold, release = threading.Event(), threading.Event()
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("hold_tool"), _final("answer-BONE")],
+            "LTASK": [_action("ok_tool"), _final("answer-L")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[CountedTool(name="ok_tool"), HoldTool(entered=in_hold, release=release)],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, PRE_DEADLINE_LIMIT)
+    try:
+        work.start()
+        assert in_hold.wait(HOLD), "BONE did not build"
+
+        later = _raised(
+            lambda: work.bone.setdefault(
+                "later", coworker.execute_task(_task(coworker, "LTASK"))
+            )
+        )
+        messages = "\n".join(str(m.get("content")) for m in coworker.last_messages)
+        assert not work.ended.is_set(), "the later call should end before the deadline"
+
+        assert later is None, repr(later)
+        assert work.bone.pop("later") == "answer-L"
+        bone_executor = invoked.get("BONE")
+        assert bone_executor is not None and bone_executor.task is not None
+        assert bone_executor.task.description == "BONE do it"
+        assert "LTASK do it" in messages
+        assert "BONE do it" not in messages
+    finally:
+        _end_coworker_work(work, release)
+
+
+def test_live_coworker_call_preparing_leaves_a_running_calls_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's call on coworker B (BONE) is held at the start of its preparation,
+    before A's deadline. A later call on B (XTASK) records a tool failure and
+    waits; BONE then prepares: B's failure record still holds XTASK's
+    failure, and both calls return their own answers."""
+    hold = _hold_preparation(monkeypatch, "BONE")
+    x_failed, x_release, bone_asked = (threading.Event() for _ in range(3))
+
+    def x_second() -> str:
+        x_failed.set()
+        x_release.wait(HOLD)
+        return _final("answer-X")
+
+    def bone_reply() -> str:
+        bone_asked.set()
+        return _final("answer-BONE")
+
+    b_llm = ScriptedLLM(
+        {"BONE": [bone_reply], "XTASK": [_action("fail_tool"), x_second]}
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[FailingTool()],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, 3)
+    thread_x: threading.Thread | None = None
+    try:
+        work.start()
+        assert hold.held.wait(HOLD), "BONE did not start preparing"
+        thread_x, x = _in_thread(
+            lambda: coworker.execute_task(_task(coworker, "XTASK"))
+        )
+        assert x_failed.wait(HOLD), "XTASK did not record its failure"
+        assert _failed_tools(coworker) == ["fail_tool"]
+        hold.gate.set()
+        assert _wait_until(lambda: bone_asked.is_set() or bool(work.bone)), (
+            "BONE did not prepare"
+        )
+        assert "raised" not in work.a, "BONE should prepare before the deadline"
+
+        assert _failed_tools(coworker) == ["fail_tool"]
+        x_release.set()
+        thread_x.join(HOLD)
+        assert x.get("result") == "answer-X", repr(x)
+        assert _wait_until(lambda: bool(work.bone)), "BONE did not end"
+        assert work.bone.get("result") == "answer-BONE", repr(work.bone)
+    finally:
+        _end_coworker_work(work, hold.gate, x_release)
+        if thread_x is not None:
+            thread_x.join(HOLD)
+
+
+def test_timed_out_call_preparing_leaves_a_running_kickoffs_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's call on coworker B (BONE) is held at the start of its preparation
+    past A's deadline. A kickoff of B made outside any execution records a
+    tool failure and waits; BONE then prepares: B's failure record still
+    holds the kickoff's failure."""
+    hold = _hold_preparation(monkeypatch, "BONE")
+    k_failed, bone_asked = threading.Event(), threading.Event()
+
+    def k_second() -> str:
+        k_failed.set()
+        bone_asked.wait(HOLD)
+        return _final("answer-K")
+
+    def bone_reply() -> str:
+        bone_asked.set()
+        return _final("answer-BONE")
+
+    b_llm = ScriptedLLM(
+        {"BONE": [bone_reply], "KTASK": [_action("fail_tool"), k_second]}
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[FailingTool()],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, LIMIT)
+    thread_k: threading.Thread | None = None
+    try:
+        work.start()
+        assert work.ended.wait(HOLD), "A's call did not return"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        assert hold.held.is_set(), "BONE should be preparing at the deadline"
+
+        thread_k, k = _in_thread(lambda: coworker.kickoff("KTASK do it"))
+        assert k_failed.wait(HOLD), "the kickoff did not record its failure"
+        assert _failed_tools(coworker) == ["fail_tool"]
+        hold.gate.set()
+        assert bone_asked.wait(HOLD), "BONE did not prepare and reach its model call"
+
+        assert _failed_tools(coworker) == ["fail_tool"]
+        thread_k.join(HOLD)
+        assert str(k.get("result")) == "answer-K", repr(k)
+    finally:
+        _end_coworker_work(work, hold.gate, bone_asked)
+        if thread_k is not None:
+            thread_k.join(HOLD)
+
+
+@pytest.mark.parametrize("later", ["crew_kickoff", "create_agent_executor"])
+def test_build_outside_any_execution_leaves_a_running_calls_executor(
+    later: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A's call on coworker B (BONE) runs with tools of its own, has built and
+    blocks in one of them. Before A's deadline, from outside any execution, a
+    crew with a task on B is kicked off, or B's executor is built: BONE's
+    executor keeps its tools and prompt, BONE's own tool runs after the
+    deadline, and the later build is not BONE's executor."""
+    invoked = _Invoked(monkeypatch, ["BONE", "LTASK"])
+    in_hold, release = threading.Event(), threading.Event()
+    own = CountedTool(name="own_tool")
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("hold_tool"), _action("own_tool"), _final("answer-BONE")],
+            "LTASK": [_final("answer-L")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[CountedTool(name="ok_tool")],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(
+        coworker,
+        PRE_DEADLINE_LIMIT,
+        bone_tools=[HoldTool(entered=in_hold, release=release), own],
+    )
+    try:
+        work.start()
+        assert in_hold.wait(HOLD), "BONE did not build"
+        bone_executor = invoked.get("BONE")
+        assert bone_executor is not None
+        bone_prompt = bone_executor.prompt
+
+        outcome: dict[str, Any] = {}
+        if later == "crew_kickoff":
+            crew = Crew(
+                agents=[coworker],
+                tasks=[
+                    Task(description="LTASK do it", expected_output="x", agent=coworker)
+                ],
+                verbose=False,
+            )
+            outcome["raised"] = _raised(
+                lambda: outcome.setdefault("result", crew.kickoff())
+            )
+        else:
+            coworker.create_agent_executor()
+        assert not work.ended.is_set(), "the later call should end before the deadline"
+
+        assert [t.name for t in bone_executor.tools] == ["hold_tool", "own_tool"]
+        assert bone_executor.prompt is bone_prompt
+        if later == "crew_kickoff":
+            assert outcome["raised"] is None, repr(outcome["raised"])
+            assert outcome["result"].raw == "answer-L"
+            assert invoked.get("LTASK") is not bone_executor
+        else:
+            assert coworker.agent_executor is not bone_executor
+
+        assert work.ended.wait(HOLD), "A's call did not return"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        release.set()
+        assert _wait_until(lambda: own.ran == 1), "BONE's own tool did not run"
+    finally:
+        _end_coworker_work(work, release)
+
+
+@pytest.mark.parametrize("entry", ["kickoff", "kickoff_async", "akickoff"])
+def test_kickoff_does_not_resume_an_executor_timed_out_work_runs_on(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B's call times out while its tool blocks; its executor is then marked
+    as resuming, as a checkpoint restore marks it. A kickoff of B made outside
+    any execution returns its own answer, on neither that executor nor its
+    tools handler, and the timed-out work keeps both."""
+    invoked = _Invoked(monkeypatch, ["LTASK"])
+    release, runs = threading.Event(), Runs()
+    llm = ScriptedLLM(
+        {
+            "BTASK": [_action("slow_tool"), _final("answer-B")],
+            "LTASK": [_final("answer-L")],
+        }
+    )
+    agent = _agent(llm, [BlockingTool(release=release, runs=runs)])
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "BTASK"))
+        first_executor, first_handler = agent.agent_executor, agent.tools_handler
+        assert first_executor is not None
+        first_executor._resuming = True
+
+        assert current_execution() is None
+        outcome: dict[str, Any] = {}
+        outcome["raised"] = _raised(
+            lambda: outcome.setdefault("result", _kick_off(agent, entry, "LTASK do it"))
+        )
+
+        assert outcome["raised"] is None, repr(outcome["raised"])
+        assert str(outcome["result"]) == "answer-L"
+        later_executor = invoked.get("LTASK")
+        assert later_executor is not None
+        assert later_executor is not first_executor
+        assert later_executor.tools_handler is not first_handler
+        assert first_executor.tools_handler is first_handler
+    finally:
+        _settle(release, runs)
+        _wait_until(lambda: llm.calls_for("BTASK") >= 2)
         time.sleep(0.5)
         crewai_event_bus.flush()

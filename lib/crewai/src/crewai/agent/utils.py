@@ -24,6 +24,7 @@ from crewai.utilities.types import LLMMessage
 
 if TYPE_CHECKING:
     from crewai.agent.core import Agent
+    from crewai.agents.agent_executor import AgentExecutor
     from crewai.task import Task
     from crewai.tools.base_tool import BaseTool
 
@@ -266,7 +267,7 @@ def process_tool_results(agent: Agent, result: Any) -> Any:
     return result
 
 
-def save_last_messages(agent: Agent) -> None:
+def save_last_messages(agent: Agent, executor: AgentExecutor | None = None) -> None:
     """Save the last messages from agent executor.
 
     Sanitizes messages to be compatible with TaskOutput's LLMMessage type,
@@ -275,13 +276,16 @@ def save_last_messages(agent: Agent) -> None:
 
     Args:
         agent: The agent instance.
+        executor: The executor the call ran on; the agent's when not given.
     """
-    if not agent.agent_executor or not hasattr(agent.agent_executor, "messages"):
+    if executor is None:
+        executor = agent.agent_executor
+    if not executor or not hasattr(executor, "messages"):
         agent._last_messages = []
         return
 
     sanitized_messages: list[LLMMessage] = []
-    for msg in agent.agent_executor.messages:
+    for msg in executor.messages:
         role = msg.get("role", "")
         if role not in ("user", "assistant", "system", "tool"):
             continue

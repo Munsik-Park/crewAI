@@ -275,8 +275,9 @@ class Agent(BaseAgent):
     # agent's executor; an executor taken by work whose call has timed out is
     # not reused by a later call.
     _executor_taken_by: ExecutionHolder | None = PrivateAttr(default=None)
-    # The executions of this agent whose call has not yet returned.
-    _running_calls: list[ExecutionHolder] = PrivateAttr(default_factory=list)
+    # The calls on this agent that have not yet returned: the holder of each
+    # execution, and a marker of each kickoff made outside any execution.
+    _running_calls: list[object] = PrivateAttr(default_factory=list)
     # The construction-time ``llm_overlay`` read happened; see post_init_setup.
     _overlay_read: bool = PrivateAttr(default=False)
     # The llm the agent was declared with, resolved before any overlay read: what
@@ -751,16 +752,12 @@ class Agent(BaseAgent):
     def _reset_call_records(self) -> None:
         """Clear the agent's tool failure record and last used tool for a new call.
 
-        Left as they are when this call's work has timed out and another call
-        has taken the agent since: they are that call's.
+        Left as they are while another call on the agent is running: they are
+        that call's.
         """
         holder = current_execution()
         with _executor_hand_off_lock:
-            if (
-                holder is not None
-                and holder.abandoned()
-                and self._executor_taken_by is not holder
-            ):
+            if holder is not None and self._runs_another_call(holder):
                 return
             self.reset_tool_failures()
             if self.tools_handler:
@@ -936,7 +933,7 @@ class Agent(BaseAgent):
         if not is_abandoned():
             # Work whose call has timed out leaves the agent's last messages
             # and MCP clients to the calls that use them.
-            save_last_messages(self)
+            save_last_messages(self, self._call_executor())
             self._cleanup_mcp_clients()
 
         return result
@@ -1046,6 +1043,9 @@ class Agent(BaseAgent):
     ) -> Any:
         """Execute a task with the agent.
 
+        A call that starts while another call runs on this agent's executor
+        runs on an executor of its own.
+
         Args:
             task: Task to execute.
             context: Context to execute the task in.
@@ -1147,11 +1147,12 @@ class Agent(BaseAgent):
     def _enter_execution(
         self, task: Task
     ) -> tuple[ExecutionHolder, contextvars.Token[ExecutionHolder | None]]:
-        """Open this call's execution holder and claim the agent's executor.
+        """Open this call's execution holder and list the call as running.
 
         A call made inside work whose own call has timed out is refused before
         it touches the agent. An executor (and its tools handler) last taken by
-        such work is left to that work, and this call builds its own.
+        such work is left to that work; the executor is taken when the call
+        builds it (``create_agent_executor``).
 
         Returns:
             The holder, and the token that closes it.
@@ -1167,7 +1168,6 @@ class Agent(BaseAgent):
         holder, token = open_execution(str(task.description))
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
-            self._executor_taken_by = holder
             self._running_calls.append(holder)
         return holder, token
 
@@ -1187,6 +1187,35 @@ class Agent(BaseAgent):
             own.append(holder)
             holder = holder.parent
         return any(all(call is not h for h in own) for call in self._running_calls)
+
+    def _executor_held_by_another_call(self, holder: ExecutionHolder | None) -> bool:
+        """Whether the agent's executor was last taken by a call that is still
+        running and that the work of ``holder`` is not part of. Call with
+        ``_executor_hand_off_lock`` held."""
+        taker = self._executor_taken_by
+        if taker is None or all(call is not taker for call in self._running_calls):
+            return False
+        while holder is not None:
+            if holder is taker:
+                return False
+            holder = holder.parent
+        return True
+
+    def _list_kickoff_as_running(self) -> object | None:
+        """List a kickoff made outside any execution among the running calls,
+        until ``_unlist_kickoff`` is given the marker returned."""
+        if current_execution() is not None:
+            return None
+        marker = object()
+        with _executor_hand_off_lock:
+            self._running_calls.append(marker)
+        return marker
+
+    def _unlist_kickoff(self, marker: object | None) -> None:
+        if marker is None:
+            return
+        with _executor_hand_off_lock:
+            self._running_calls.remove(marker)
 
     def _let_go_of_abandoned_executor(self, holder: ExecutionHolder | None) -> None:
         """Drop the executor and tools handler when another call that has
@@ -1495,8 +1524,11 @@ class Agent(BaseAgent):
 
         An executor last taken by another call whose work has timed out is left
         to that work and a new one is built. A call whose own work has timed
-        out while a later call holds the agent's executor builds one for itself
-        and does not touch the agent's.
+        out, or that finds the agent's executor in use by another running
+        call, runs on an executor of its own and leaves the agent's alone. A
+        build made outside any execution while another call runs on the
+        agent's executor leaves that call's executor alone and gives the agent
+        a new one.
         """
         configured_tools = tools if tools is not None else self.tools or []
         raw_tools = self._add_skill_loader_tool(list(configured_tools), task=task)
@@ -1507,16 +1539,11 @@ class Agent(BaseAgent):
         holder = current_execution()
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
-            owner = self._executor_taken_by
-            if (
-                holder is not None
-                and holder.abandoned()
-                and owner is not None
-                and owner is not holder
-                and self.agent_executor is not None
+            if holder is not None and (
+                holder.abandoned() or self._executor_held_by_another_call(holder)
             ):
-                # This call's work has timed out and a later call holds the
-                # agent's executor: run on a new one, leaving the agent's alone.
+                # Work that has timed out takes nothing of the agent's, and an
+                # executor another running call is on stays that call's.
                 holder.executor = self._new_agent_executor(
                     task,
                     parsed_tools,
@@ -1527,6 +1554,12 @@ class Agent(BaseAgent):
                     self._fresh_tools_handler(),
                 )
                 return
+            if holder is None and self._executor_held_by_another_call(None):
+                # The running call keeps its executor and tools handler; the
+                # agent gets new ones.
+                self.agent_executor = None
+                self._executor_taken_by = None
+                self.tools_handler = self._fresh_tools_handler()
             if holder is not None:
                 self._executor_taken_by = holder
             if self.agent_executor is not None:
@@ -1927,25 +1960,22 @@ class Agent(BaseAgent):
         """
         if spreadsheets is None:
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
-        # A kickoff starts the agent's records afresh, on an executor and tools
-        # handler that no timed-out call is still running on. One inside an
-        # execution runs on a tools handler of its own, and leaves the records
-        # alone when its work has timed out or another call on the agent is
-        # running: the records are then that call's.
+        # A kickoff starts the agent's records afresh and runs on a tools
+        # handler of its own. One inside an execution leaves the records alone
+        # while another call on the agent is running: they are then that
+        # call's. It resumes the agent's executor only when no other running
+        # call is on it.
         holder = current_execution()
         in_execution = holder is not None
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
-            if not in_execution or (
-                not is_abandoned(holder) and not self._runs_another_call(holder)
-            ):
+            if not in_execution or not self._runs_another_call(holder):
                 self.reset_tool_failures()
 
                 if self.tools_handler:
                     self.tools_handler.last_used_tool = None
-        tools_handler = (
-            self._fresh_tools_handler() if in_execution else self.tools_handler
-        )
+            may_resume = not self._executor_held_by_another_call(holder)
+        tools_handler = self._fresh_tools_handler()
 
         # Work that has timed out keeps the tools it resolves to its own run.
         abandoned = is_abandoned()
@@ -1998,7 +2028,7 @@ class Agent(BaseAgent):
 
         prompt, stop_words, rpm_limit_fn = self._build_execution_prompt(raw_tools)
 
-        if _is_resuming_agent_executor(self.agent_executor):
+        if may_resume and _is_resuming_agent_executor(self.agent_executor):
             executor = self.agent_executor
             if not isinstance(self.llm, BaseLLM):
                 raise RuntimeError(
@@ -2251,6 +2281,7 @@ class Agent(BaseAgent):
         spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
         execution_token = begin_execution()
         scope = enter_spreadsheet_scope(spreadsheets)
+        running = self._list_kickoff_as_running()
         try:
             executor, inputs, agent_info, parsed_tools = self._prepare_kickoff(
                 messages, response_format, input_files, spreadsheets
@@ -2286,6 +2317,7 @@ class Agent(BaseAgent):
             except Exception as e:
                 self._emit_kickoff_error(agent_info, e)
         finally:
+            self._unlist_kickoff(running)
             exit_spreadsheet_scope(scope)
             end_execution(execution_token)
 
@@ -2636,6 +2668,7 @@ class Agent(BaseAgent):
         )
         execution_token = begin_execution()
         scope = enter_spreadsheet_scope(spreadsheets)
+        running = self._list_kickoff_as_running()
         try:
             executor, inputs, agent_info, parsed_tools = self._prepare_kickoff(
                 messages, response_format, input_files, spreadsheets
@@ -2671,6 +2704,7 @@ class Agent(BaseAgent):
             except Exception as e:
                 self._emit_kickoff_error(agent_info, e)
         finally:
+            self._unlist_kickoff(running)
             exit_spreadsheet_scope(scope)
             end_execution(execution_token)
 
