@@ -753,14 +753,16 @@ class Agent(BaseAgent):
         """Clear the agent's tool failure record and last used tool for a new call.
 
         Left as they are while another call on the agent is running whose
-        work has not timed out: they are that call's.
+        work has not timed out: they are that call's. The tools handler is
+        also left alone while another running call is on the agent's
+        executor, even one whose work has timed out: it still runs on it.
         """
         holder = current_execution()
         with _executor_hand_off_lock:
             if holder is not None and self._runs_another_live_call(holder):
                 return
             self.reset_tool_failures()
-            if self.tools_handler:
+            if self.tools_handler and not self._executor_held_by_another_call(holder):
                 self.tools_handler.last_used_tool = None
 
     def _with_spreadsheets(

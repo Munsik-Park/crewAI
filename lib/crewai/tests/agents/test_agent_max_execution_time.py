@@ -18,7 +18,8 @@ preparation clears the other's records; a build outside any execution leaves
 the executor a running call is on alone; a kickoff does not resume an
 executor the timed-out work runs on; and a later call on a coworker that a
 call of the timed-out work still runs on reports none of that call's tool
-failures as its own.
+failures as its own, and, when it starts before the deadline and prepares
+after it, leaves the last used tool of the handler that call runs on.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -1951,3 +1952,70 @@ def test_later_call_on_coworker_reports_none_of_a_timed_out_calls_failures(
         assert coworker.last_tool_failures == []
     finally:
         _end_coworker_work(work, release)
+
+
+@pytest.mark.parametrize("entry", ["execute_task", "aexecute_task"])
+def test_later_call_preparing_after_the_deadline_leaves_a_timed_out_calls_last_tool(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """A's call on coworker B (BONE) uses ``counted_tool`` and waits in its
+    next model step. A later call on B (LTASK) starts before A's deadline and
+    is held at the start of its preparation until A has timed out. BONE then
+    asks for ``counted_tool`` again with the same arguments: the repeated call
+    is still stopped, so the tool has run once."""
+    in_step, go = threading.Event(), threading.Event()
+
+    def bone_second_step() -> str:
+        in_step.set()
+        go.wait(HOLD)
+        return _action("counted_tool")
+
+    counted = CountedTool()
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("counted_tool"), bone_second_step, _final("answer-C")],
+            "LTASK": [_final("answer-L")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[counted],
+        cache=False,
+        verbose=False,
+    )
+    hold = _hold_preparation(monkeypatch, "LTASK")
+    work = _a_calling_bone(coworker, PRE_DEADLINE_LIMIT)
+    later: threading.Thread | None = None
+    try:
+        work.start()
+        assert in_step.wait(HOLD), "BONE did not reach its second step"
+        assert counted.ran == 1
+
+        task = _task(coworker, "LTASK")
+        if entry == "execute_task":
+            later, out = _in_thread(lambda: coworker.execute_task(task))
+        else:
+            later, out = _in_thread(lambda: asyncio.run(coworker.aexecute_task(task)))
+        assert hold.held.wait(HOLD), "the later call did not start preparing"
+        assert not work.ended.is_set(), (
+            "the later call should start before the deadline"
+        )
+
+        assert work.ended.wait(HOLD), "A's call did not end"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        hold.gate.set()
+        later.join(HOLD)
+        assert out.get("result") == "answer-L", repr(out)
+        assert not work.bone, "BONE should still run after the later call"
+
+        go.set()
+        assert _wait_until(lambda: bool(work.bone), HOLD + 4), "BONE did not end"
+        assert counted.ran == 1
+    finally:
+        hold.gate.set()
+        if later is not None:
+            later.join(HOLD)
+        _end_coworker_work(work, go)
