@@ -7,7 +7,8 @@ coworker starts: it neither takes over that call's executor, nor gives back
 its tool budget, nor puts its knowledge query into that call's prompt, nor
 clears that call's last used tool and failure record. A kickoff the timed-out
 work runs keeps off a later call on its agent, and one it would start after
-the timeout is refused.
+the timeout is refused. A kickoff inside an execution with no time limit
+anywhere starts the agent's failure record and last used tool afresh.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -994,6 +995,58 @@ def test_kickoff_running_in_timed_out_work_keeps_off_a_later_call(
             thread_a.join(HOLD)
         _wait_until(lambda: bool(kick) and a_llm.calls_for("ATASK") == 2)
         time.sleep(0.5)
+        crewai_event_bus.flush()
+
+
+def test_kickoff_inside_an_execution_with_no_limit_clears_the_agents_records() -> None:
+    """With no time limit anywhere, C's call records a tool failure; then a
+    tool of A's call kicks off C, which fails nothing. Read outside an
+    execution, C's failure record and last used tool are the kickoff's."""
+    c_llm = ScriptedLLM(
+        {
+            "CONE": [_action("fail_tool"), _final("answer-CONE")],
+            "KTASK": [_final("answer-K")],
+        }
+    )
+    coworker = Agent(
+        role="c",
+        goal="g",
+        backstory="b",
+        llm=c_llm,
+        tools=[FailingTool()],
+        cache=False,
+        verbose=False,
+    )
+    kick: dict[str, Any] = {}
+
+    class KickOff(BaseTool):
+        name: str = "kick_off_c"
+        description: str = "Kicks off C."
+
+        def _run(self) -> str:
+            kick["result"] = str(coworker.kickoff("KTASK do it"))
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("kick_off_c"), _final("answer-A")]})
+    agent = Agent(
+        role="a",
+        goal="g",
+        backstory="b",
+        llm=a_llm,
+        tools=[KickOff()],
+        cache=False,
+        verbose=False,
+    )
+    try:
+        coworker.execute_task(_task(coworker, "CONE"))
+        assert [r.tool_name for r in coworker.last_tool_failures] == ["fail_tool"]
+        assert _last_used(coworker) == "fail_tool"
+
+        assert agent.execute_task(_task(agent, "ATASK")) == "answer-A"
+        assert kick.get("result") == "answer-K", repr(kick)
+        assert coworker.last_tool_failures == []
+        assert _last_used(coworker) is None
+    finally:
         crewai_event_bus.flush()
 
 

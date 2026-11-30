@@ -9,7 +9,9 @@ work is *abandoned* when its own holder or any holder above it is flagged
 (a call that a tool of the work makes on another agent is part of it).
 
 The holder is private to crewAI: nothing here is serialized, and code that
-runs with no holder (``LiteAgent``, ``Agent.kickoff``) is never abandoned.
+runs with no holder (``LiteAgent``, or ``Agent.kickoff`` outside any
+execution) is never abandoned. A kickoff inside an execution runs under the
+enclosing holder.
 """
 
 from __future__ import annotations
@@ -28,11 +30,23 @@ class AbandonedWorkError(RuntimeError):
 class ExecutionHolder:
     """One agent call's marker, shared by reference with the call's work."""
 
-    __slots__ = ("_flagged", "_tool_uses", "deadline", "executor", "label", "parent")
+    __slots__ = (
+        "_flagged",
+        "_tool_uses",
+        "deadline",
+        "executor",
+        "label",
+        "limited",
+        "parent",
+    )
 
-    def __init__(self, label: str, parent: ExecutionHolder | None) -> None:
+    def __init__(
+        self, label: str, parent: ExecutionHolder | None, limited: bool = False
+    ) -> None:
         self.label = label
         self.parent = parent
+        # Whether this call runs under a time limit.
+        self.limited = limited
         self.deadline: float | None = None
         self._flagged = False
         # Uses of each tool object made by this call, keyed by id().
@@ -48,6 +62,16 @@ class ExecutionHolder:
         holder: ExecutionHolder | None = self
         while holder is not None:
             if holder._flagged:
+                return True
+            holder = holder.parent
+        return False
+
+    def may_time_out(self) -> bool:
+        """Whether this work has timed out or still can: a holder at or above
+        this one is flagged or runs under a time limit."""
+        holder: ExecutionHolder | None = self
+        while holder is not None:
+            if holder._flagged or holder.limited:
                 return True
             holder = holder.parent
         return False
@@ -79,9 +103,14 @@ _listeners: list[Callable[[ExecutionHolder], None]] = []
 _flag_lock = threading.Lock()
 
 
-def open_execution(label: str) -> tuple[ExecutionHolder, Token[ExecutionHolder | None]]:
-    """Open a fresh holder below the current one and make it current."""
-    holder = ExecutionHolder(label, _current.get())
+def open_execution(
+    label: str, limited: bool = False
+) -> tuple[ExecutionHolder, Token[ExecutionHolder | None]]:
+    """Open a fresh holder below the current one and make it current.
+
+    ``limited`` marks a call that runs under a time limit.
+    """
+    holder = ExecutionHolder(label, _current.get(), limited)
     return holder, _current.set(holder)
 
 

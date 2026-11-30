@@ -1160,7 +1160,9 @@ class Agent(BaseAgent):
                 f"Task '{task.description}' was not started: the call it runs "
                 "inside has timed out."
             )
-        holder, token = open_execution(str(task.description))
+        holder, token = open_execution(
+            str(task.description), limited=self.max_execution_time is not None
+        )
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
             self._executor_taken_by = holder
@@ -1905,11 +1907,13 @@ class Agent(BaseAgent):
         """
         if spreadsheets is None:
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
-        # A kickoff inside an execution may become part of timed-out work, so
-        # it leaves the agent's records and tools handler to the other calls
-        # on the agent and runs on a handler of its own.
-        in_execution = current_execution() is not None
-        if not in_execution:
+        # A kickoff inside an execution runs on a tools handler of its own.
+        # When that work may time out, the kickoff may become part of
+        # timed-out work, so it also leaves the agent's records to the other
+        # calls on the agent.
+        holder = current_execution()
+        in_execution = holder is not None
+        if holder is None or not holder.may_time_out():
             self.reset_tool_failures()
 
             if self.tools_handler:
