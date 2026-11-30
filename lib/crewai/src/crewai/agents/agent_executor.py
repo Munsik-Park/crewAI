@@ -31,6 +31,7 @@ from crewai.agents.parser import (
     AgentFinish,
     OutputParserError,
 )
+from crewai.core.abandoned_work import is_abandoned, own_tool_uses
 from crewai.core.providers.human_input import (
     AsyncExecutorContext,
     ExecutorContext,
@@ -2278,12 +2279,10 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
 
         # Check if tool has reached max usage count
         max_usage_reached = False
-        if (
-            original_tool
-            and original_tool.max_usage_count is not None
-            and original_tool.current_usage_count >= original_tool.max_usage_count
-        ):
-            max_usage_reached = True
+        if original_tool and original_tool.max_usage_count is not None:
+            own_uses = own_tool_uses(original_tool)
+            used = original_tool.current_usage_count if own_uses is None else own_uses
+            max_usage_reached = used >= original_tool.max_usage_count
 
         structured_tool: CrewStructuredTool | None = None
         if original_tool is not None:
@@ -3559,6 +3558,10 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
         Returns:
             Final answer after feedback.
         """
+        if is_abandoned():
+            # The call this work belongs to has timed out: nobody is asked.
+            self._complete_feedback(formatted_answer)
+            return formatted_answer
         self.messages = self.state.messages
         provider = get_provider()
         final_answer = provider.handle_feedback(
@@ -3578,6 +3581,10 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
         Returns:
             Final answer after feedback.
         """
+        if is_abandoned():
+            # The call this work belongs to has timed out: nobody is asked.
+            self._complete_feedback(formatted_answer)
+            return formatted_answer
         self.messages = self.state.messages
         provider = get_provider()
         final_answer = await provider.handle_feedback_async(

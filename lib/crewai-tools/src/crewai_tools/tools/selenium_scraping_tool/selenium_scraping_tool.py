@@ -80,9 +80,9 @@ class SeleniumScrapingTool(BaseTool):
                 By,
             )
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'selenium' and 'webdriver-manager' packages. Would you like to install it?"
             ):
                 import subprocess

@@ -84,9 +84,9 @@ class FirecrawlSearchTool(BaseTool):
 
             self._firecrawl = FirecrawlApp(api_key=self.api_key)
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'firecrawl-py' package. Would you like to install it?"
             ):
                 import subprocess

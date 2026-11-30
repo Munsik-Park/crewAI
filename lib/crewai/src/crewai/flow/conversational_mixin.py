@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
+from crewai.core.abandoned_work import is_abandoned
+from crewai.core.providers.console_input import console_prompt, routed_input
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.flow_events import (
     ConversationMessageAddedEvent,
@@ -71,6 +73,21 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+_builtin_input = input
+
+
+def _console_chat_read(prompt: str) -> str:
+    """The chat loop's read of the console when no ``input_fn`` is given.
+
+    In work whose agent call has timed out it ends the loop as end of input
+    does, with nothing shown or read.
+    """
+    if is_abandoned():
+        raise EOFError
+    with console_prompt():
+        return routed_input(prompt)
 
 
 def _iter_condition_labels(condition: Any) -> set[str]:
@@ -719,7 +736,10 @@ class _ConversationalMixin:
         try:
             while True:
                 try:
-                    message = input_fn(prompt).strip()
+                    if input_fn is _builtin_input:
+                        message = _console_chat_read(prompt).strip()
+                    else:
+                        message = input_fn(prompt).strip()
                 except (EOFError, KeyboardInterrupt):
                     output_fn("")
                     break

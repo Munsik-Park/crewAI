@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from crewai.core.abandoned_work import is_abandoned
+
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +302,7 @@ def _record_failure(agent: Any, record: ToolFailureRecord) -> None:
         records.append(record)
 
     failures = getattr(agent, "_tool_failures", None)
-    if isinstance(failures, list):
+    if isinstance(failures, list) and not is_abandoned():
         failures.append(record)
 
 

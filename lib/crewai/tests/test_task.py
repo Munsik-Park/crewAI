@@ -3,6 +3,7 @@
 import ast
 import json
 import os
+import threading
 import time
 from functools import partial
 from hashlib import md5
@@ -1729,10 +1730,16 @@ def test_task_with_max_execution_time_exceeded():
 
     """Test that execution raises TimeoutError when max_execution_time is exceeded."""
 
+    # The error does not wait for the task's work, so the tool waits on a
+    # release instead of sleeping, and the test waits for the work to end:
+    # nothing it starts outlives it.
+    release = threading.Event()
+    threads_before = set(threading.enumerate())
+
     @tool("what amazing tool", result_as_answer=True)
     def my_tool() -> str:
         "My tool"
-        time.sleep(10)
+        release.wait(10)
         return "okay"
 
     researcher = Agent(
@@ -1753,8 +1760,22 @@ def test_task_with_max_execution_time_exceeded():
         agent=researcher,
     )
 
-    with pytest.raises(TimeoutError):
-        task.execute_sync(agent=researcher)
+    workers: list[threading.Thread] = []
+    try:
+        with pytest.raises(TimeoutError):
+            task.execute_sync(agent=researcher)
+    finally:
+        release.set()
+        # The worker the limit left running (agent/core.py's thread pool).
+        workers = [
+            thread
+            for thread in set(threading.enumerate()) - threads_before
+            if thread.name.startswith("ThreadPoolExecutor-")
+        ]
+        for thread in workers:
+            thread.join(10)
+    assert workers, "the timed-out work should have run in a worker thread"
+    assert not any(thread.is_alive() for thread in workers), "the worker did not end"
 
 
 @pytest.mark.vcr()

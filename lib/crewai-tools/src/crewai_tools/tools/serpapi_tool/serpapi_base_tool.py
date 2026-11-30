@@ -28,9 +28,9 @@ class SerpApiBaseTool(BaseTool):
         try:
             from serpapi import Client
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'serpapi' package. Would you like to install it?"
             ):
                 import subprocess

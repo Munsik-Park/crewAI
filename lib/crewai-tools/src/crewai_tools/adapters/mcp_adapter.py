@@ -157,9 +157,9 @@ class MCPServerAdapter:
         )
 
         if not MCP_AVAILABLE:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'mcp' package. Would you like to install it?"
             ):
                 import subprocess

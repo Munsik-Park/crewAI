@@ -20,6 +20,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExporter,
 )
 
+from crewai.core.abandoned_work import is_abandoned
 from crewai.events.listeners.tracing.utils import (
     prompt_user_for_trace_viewing,
     tracing_asked_for,
@@ -125,6 +126,11 @@ class EphemeralSpanBuffer(SpanExporter):
                     self._dropped,
                 )
             if not buffered:
+                return
+            if is_abandoned():
+                # The run's agent call has timed out: nobody is asked, the
+                # first run is not recorded as answered, nothing is shared.
+                logger.info("Ephemeral trace of timed-out work discarded")
                 return
             # A host's consent callback stays authoritative — it is policy, and
             # an embedder may answer no for reasons of its own. What it replaces

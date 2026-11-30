@@ -191,9 +191,9 @@ class OxylabsBaseTool(BaseTool):
         try:
             from oxylabs import RealtimeClient  # type: ignore[import-untyped]
         except ImportError:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if not click.confirm(
+            if not confirm(
                 "You are missing the 'oxylabs' package. Would you like to install it?"
             ):
                 raise ImportError(

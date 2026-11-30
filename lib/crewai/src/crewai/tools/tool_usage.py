@@ -13,6 +13,11 @@ from crewai_core.printer import PRINTER
 import json5
 from json_repair import repair_json
 
+from crewai.core.abandoned_work import (
+    is_abandoned,
+    own_tool_uses,
+    record_tool_use,
+)
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.tool_usage_events import (
     ToolSelectionErrorEvent,
@@ -416,7 +421,13 @@ class ToolUsage:
                         result_as_answer = available_tool.result_as_answer
                         data["result_as_answer"] = result_as_answer
 
-                    if self.agent and hasattr(self.agent, "tools_results"):
+                    # Work whose agent call has timed out leaves no result on
+                    # the agent: a later call must not return it as its own.
+                    if (
+                        self.agent
+                        and hasattr(self.agent, "tools_results")
+                        and not is_abandoned()
+                    ):
                         self.agent.tools_results.append(data)
 
                     if available_tool and hasattr(
@@ -436,7 +447,9 @@ class ToolUsage:
                     elif available_tool and hasattr(
                         available_tool, "current_usage_count"
                     ):
-                        available_tool.current_usage_count += 1
+                        record_tool_use(available_tool)
+                        if own_tool_uses(available_tool) is None:
+                            available_tool.current_usage_count += 1
                         if (
                             hasattr(available_tool, "max_usage_count")
                             and available_tool.max_usage_count is not None
@@ -673,7 +686,13 @@ class ToolUsage:
                         result_as_answer = available_tool.result_as_answer
                         data["result_as_answer"] = result_as_answer
 
-                    if self.agent and hasattr(self.agent, "tools_results"):
+                    # Work whose agent call has timed out leaves no result on
+                    # the agent: a later call must not return it as its own.
+                    if (
+                        self.agent
+                        and hasattr(self.agent, "tools_results")
+                        and not is_abandoned()
+                    ):
                         self.agent.tools_results.append(data)
 
                     if available_tool and hasattr(
@@ -693,7 +712,9 @@ class ToolUsage:
                     elif available_tool and hasattr(
                         available_tool, "current_usage_count"
                     ):
-                        available_tool.current_usage_count += 1
+                        record_tool_use(available_tool)
+                        if own_tool_uses(available_tool) is None:
+                            available_tool.current_usage_count += 1
                         if (
                             hasattr(available_tool, "max_usage_count")
                             and available_tool.max_usage_count is not None
@@ -799,10 +820,16 @@ class ToolUsage:
         Returns:
             Error message if limit reached, None otherwise
         """
+        # A structured tool's count is already the call's own; any other tool
+        # object is shared, and abandoned work is held to its own uses.
+        own_uses = (
+            None if hasattr(tool, "_increment_usage_count") else own_tool_uses(tool)
+        )
+        used = getattr(tool, "current_usage_count", 0) if own_uses is None else own_uses
         if (
             hasattr(tool, "max_usage_count")
             and tool.max_usage_count is not None
-            and tool.current_usage_count >= tool.max_usage_count
+            and used >= tool.max_usage_count
         ):
             return f"Tool '{tool_name}' has reached its usage limit of {tool.max_usage_count} times and cannot be used anymore."
         return None

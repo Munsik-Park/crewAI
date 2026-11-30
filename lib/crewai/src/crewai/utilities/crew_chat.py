@@ -15,6 +15,12 @@ from crewai_core.project import configured_project_definition
 from packaging import version
 import tomli
 
+from crewai.core.abandoned_work import is_abandoned
+from crewai.core.providers.console_input import (
+    ConsoleReadWithdrawnError,
+    console_prompt,
+    routed_input,
+)
 from crewai.crew import Crew
 from crewai.llm import LLM
 from crewai.llms.base_llm import BaseLLM
@@ -217,9 +223,15 @@ def get_user_input() -> str:
         "\nYou (type your message below. Press 'Enter' twice when you're done):",
         fg="blue",
     )
+    if is_abandoned():
+        return "exit"
     user_input_lines = []
     while True:
-        line = input()
+        try:
+            with console_prompt():
+                line = routed_input()
+        except ConsoleReadWithdrawnError:
+            return "exit"
         if line.strip().lower() == "exit":
             return "exit"
         if line == "":

@@ -92,9 +92,9 @@ class ExaSearchTool(BaseTool):
         )
         global Exa
         if Exa is None:
-            import click
+            from crewai.core.providers.console_input import confirm
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'exa_py' package. Would you like to install it?"
             ):
                 import subprocess

@@ -3832,12 +3832,26 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
         Returns:
             The human's feedback as a string. Empty string if no feedback provided.
+
+        Raises:
+            AbandonedWorkError: The review belongs to work whose agent call
+                has timed out; nothing is shown or read.
         """
+        from crewai.core.abandoned_work import AbandonedWorkError, is_abandoned
+        from crewai.core.providers.console_input import (
+            ABANDONED_REASON,
+            ConsoleReadWithdrawnError,
+            console_prompt,
+            routed_input,
+        )
         from crewai.events.event_listener import event_listener
         from crewai.events.types.flow_events import (
             HumanFeedbackReceivedEvent,
             HumanFeedbackRequestedEvent,
         )
+
+        if is_abandoned():
+            raise AbandonedWorkError(ABANDONED_REASON)
 
         crewai_event_bus.emit(
             self,
@@ -3855,18 +3869,22 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         formatter.pause_live_updates()
 
         try:
-            formatter.console.print("\n" + "═" * 50, style="bold cyan")
-            formatter.console.print("  OUTPUT FOR REVIEW", style="bold cyan")
-            formatter.console.print("═" * 50 + "\n", style="bold cyan")
-            formatter.console.print(output)
-            formatter.console.print("\n" + "═" * 50 + "\n", style="bold cyan")
+            with console_prompt():
+                formatter.console.print("\n" + "═" * 50, style="bold cyan")
+                formatter.console.print("  OUTPUT FOR REVIEW", style="bold cyan")
+                formatter.console.print("═" * 50 + "\n", style="bold cyan")
+                formatter.console.print(output)
+                formatter.console.print("\n" + "═" * 50 + "\n", style="bold cyan")
 
-            formatter.console.print(message, style="yellow")
-            formatter.console.print(
-                "(Press Enter to skip, or type your feedback)\n", style="cyan"
-            )
+                formatter.console.print(message, style="yellow")
+                formatter.console.print(
+                    "(Press Enter to skip, or type your feedback)\n", style="cyan"
+                )
 
-            feedback = input("Your feedback: ").strip()
+                try:
+                    feedback = routed_input("Your feedback: ").strip()
+                except ConsoleReadWithdrawnError:
+                    raise AbandonedWorkError(ABANDONED_REASON) from None
 
             crewai_event_bus.emit(
                 self,

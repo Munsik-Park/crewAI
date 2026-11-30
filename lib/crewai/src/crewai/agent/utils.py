@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from crewai.core.abandoned_work import is_abandoned
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.knowledge_events import (
     KnowledgeRetrievalCompletedEvent,
@@ -23,6 +24,7 @@ from crewai.utilities.types import LLMMessage
 
 if TYPE_CHECKING:
     from crewai.agent.core import Agent
+    from crewai.agents.agent_executor import AgentExecutor
     from crewai.task import Task
     from crewai.tools.base_tool import BaseTool
 
@@ -156,46 +158,51 @@ def handle_knowledge_retrieval(
             from_agent=agent,
         ),
     )
+    # The call's own query and knowledge go into its prompt, not what another
+    # call on this agent wrote to the agent meanwhile. Work whose call has
+    # timed out does not write them to the agent.
+    shared = not is_abandoned()
+    query: str | None = None
+    agent_context: str | None = None
+    crew_context: str | None = None
     try:
-        agent.knowledge_search_query = agent._get_knowledge_search_query(
-            task_prompt, task
-        )
-        if agent.knowledge_search_query:
+        query = agent._get_knowledge_search_query(task_prompt, task)
+        if shared:
+            agent.knowledge_search_query = query
+        if query:
             if agent.knowledge:
-                agent_knowledge_snippets = query_func(
-                    [agent.knowledge_search_query], **knowledge_config
-                )
+                agent_knowledge_snippets = query_func([query], **knowledge_config)
                 if agent_knowledge_snippets:
-                    agent.agent_knowledge_context = extract_knowledge_context(
-                        agent_knowledge_snippets
-                    )
-                    if agent.agent_knowledge_context:
-                        task_prompt += agent.agent_knowledge_context
+                    agent_context = extract_knowledge_context(agent_knowledge_snippets)
+                    if shared:
+                        agent.agent_knowledge_context = agent_context
+                    if agent_context:
+                        task_prompt += agent_context
 
-            knowledge_snippets = crew_query_func(
-                [agent.knowledge_search_query], **knowledge_config
-            )
+            knowledge_snippets = crew_query_func([query], **knowledge_config)
             if knowledge_snippets:
-                agent.crew_knowledge_context = extract_knowledge_context(
-                    knowledge_snippets
-                )
-                if agent.crew_knowledge_context:
-                    task_prompt += agent.crew_knowledge_context
+                crew_context = extract_knowledge_context(knowledge_snippets)
+                if shared:
+                    agent.crew_knowledge_context = crew_context
+                if crew_context:
+                    task_prompt += crew_context
 
             crewai_event_bus.emit(
                 agent,
                 event=KnowledgeRetrievalCompletedEvent(
-                    query=agent.knowledge_search_query,
+                    query=query,
                     from_task=task,
                     from_agent=agent,
-                    retrieved_knowledge=_combine_knowledge_context(agent),
+                    retrieved_knowledge=_combine_knowledge_context(agent)
+                    if shared
+                    else _join_knowledge_contexts(agent_context, crew_context),
                 ),
             )
     except Exception as e:
         crewai_event_bus.emit(
             agent,
             event=KnowledgeSearchQueryFailedEvent(
-                query=agent.knowledge_search_query or "",
+                query=(agent.knowledge_search_query if shared else query) or "",
                 error=str(e),
                 from_task=task,
                 from_agent=agent,
@@ -216,8 +223,15 @@ def _combine_knowledge_context(agent: Agent) -> str:
     Returns:
         Combined knowledge context string.
     """
-    agent_ctx = agent.agent_knowledge_context or ""
-    crew_ctx = agent.crew_knowledge_context or ""
+    return _join_knowledge_contexts(
+        agent.agent_knowledge_context, agent.crew_knowledge_context
+    )
+
+
+def _join_knowledge_contexts(agent_ctx: str | None, crew_ctx: str | None) -> str:
+    """Join an agent and a crew knowledge context into a single string."""
+    agent_ctx = agent_ctx or ""
+    crew_ctx = crew_ctx or ""
     separator = "\n" if agent_ctx and crew_ctx else ""
     return agent_ctx + separator + crew_ctx
 
@@ -253,7 +267,7 @@ def process_tool_results(agent: Agent, result: Any) -> Any:
     return result
 
 
-def save_last_messages(agent: Agent) -> None:
+def save_last_messages(agent: Agent, executor: AgentExecutor | None = None) -> None:
     """Save the last messages from agent executor.
 
     Sanitizes messages to be compatible with TaskOutput's LLMMessage type,
@@ -262,13 +276,16 @@ def save_last_messages(agent: Agent) -> None:
 
     Args:
         agent: The agent instance.
+        executor: The executor the call ran on; the agent's when not given.
     """
-    if not agent.agent_executor or not hasattr(agent.agent_executor, "messages"):
+    if executor is None:
+        executor = agent.agent_executor
+    if not executor or not hasattr(executor, "messages"):
         agent._last_messages = []
         return
 
     sanitized_messages: list[LLMMessage] = []
-    for msg in agent.agent_executor.messages:
+    for msg in executor.messages:
         role = msg.get("role", "")
         if role not in ("user", "assistant", "system", "tool"):
             continue
@@ -354,47 +371,54 @@ async def ahandle_knowledge_retrieval(
             from_agent=agent,
         ),
     )
+    # As in handle_knowledge_retrieval.
+    shared = not is_abandoned()
+    query: str | None = None
+    agent_context: str | None = None
+    crew_context: str | None = None
     try:
-        agent.knowledge_search_query = agent._get_knowledge_search_query(
-            task_prompt, task
-        )
-        if agent.knowledge_search_query:
+        query = agent._get_knowledge_search_query(task_prompt, task)
+        if shared:
+            agent.knowledge_search_query = query
+        if query:
             if agent.knowledge:
                 agent_knowledge_snippets = await agent.knowledge.aquery(
-                    [agent.knowledge_search_query], **knowledge_config
+                    [query], **knowledge_config
                 )
                 if agent_knowledge_snippets:
-                    agent.agent_knowledge_context = extract_knowledge_context(
-                        agent_knowledge_snippets
-                    )
-                    if agent.agent_knowledge_context:
-                        task_prompt += agent.agent_knowledge_context
+                    agent_context = extract_knowledge_context(agent_knowledge_snippets)
+                    if shared:
+                        agent.agent_knowledge_context = agent_context
+                    if agent_context:
+                        task_prompt += agent_context
 
             if _crew:
                 knowledge_snippets = await _crew.aquery_knowledge(
-                    [agent.knowledge_search_query], **knowledge_config
+                    [query], **knowledge_config
                 )
                 if knowledge_snippets:
-                    agent.crew_knowledge_context = extract_knowledge_context(
-                        knowledge_snippets
-                    )
-                    if agent.crew_knowledge_context:
-                        task_prompt += agent.crew_knowledge_context
+                    crew_context = extract_knowledge_context(knowledge_snippets)
+                    if shared:
+                        agent.crew_knowledge_context = crew_context
+                    if crew_context:
+                        task_prompt += crew_context
 
             crewai_event_bus.emit(
                 agent,
                 event=KnowledgeRetrievalCompletedEvent(
-                    query=agent.knowledge_search_query,
+                    query=query,
                     from_task=task,
                     from_agent=agent,
-                    retrieved_knowledge=_combine_knowledge_context(agent),
+                    retrieved_knowledge=_combine_knowledge_context(agent)
+                    if shared
+                    else _join_knowledge_contexts(agent_context, crew_context),
                 ),
             )
     except Exception as e:
         crewai_event_bus.emit(
             agent,
             event=KnowledgeSearchQueryFailedEvent(
-                query=agent.knowledge_search_query or "",
+                query=(agent.knowledge_search_query if shared else query) or "",
                 error=str(e),
                 from_task=task,
                 from_agent=agent,

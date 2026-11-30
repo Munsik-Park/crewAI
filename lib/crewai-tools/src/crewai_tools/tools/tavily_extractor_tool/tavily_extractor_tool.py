@@ -97,14 +97,14 @@ class TavilyExtractorTool(BaseTool):
             try:
                 import subprocess
 
-                import click
+                from crewai.core.providers.console_input import confirm
             except ImportError:
                 raise ImportError(
                     "The 'tavily-python' package is required. 'click' and 'subprocess' are also needed to assist with installation if the package is missing. "
                     "Please install 'tavily-python' manually (e.g., 'uv add tavily-python') and ensure 'click' and 'subprocess' are available."
                 ) from None
 
-            if click.confirm(
+            if confirm(
                 "You are missing the 'tavily-python' package, which is required for TavilyExtractorTool. Would you like to install it?"
             ):
                 try:

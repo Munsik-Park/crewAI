@@ -7,6 +7,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 from crewai_core.printer import PRINTER
 
+from crewai.core.abandoned_work import is_abandoned
+from crewai.core.providers.console_input import (
+    ABANDONED_REASON,
+    ConsoleReadWithdrawnError,
+    console_prompt,
+    routed_input,
+)
 from crewai.events.event_listener import event_listener
 from crewai.hooks.dispatch import (
     HookAborted,
@@ -131,6 +138,10 @@ class LLMCallHookContext:
         Returns:
             User's input as a string (empty string if just Enter pressed)
 
+        Raises:
+            HookAborted: The hook runs in work whose agent call has timed
+                out; nothing is shown or read.
+
         Example:
             >>> def approval_hook(context: LLMCallHookContext) -> None:
             ...     if context.iterations > 5:
@@ -142,12 +153,19 @@ class LLMCallHookContext:
             ...             print("LLM call skipped by user")
         """
 
+        if is_abandoned():
+            raise HookAborted(reason=ABANDONED_REASON)
+
         event_listener.formatter.pause_live_updates()
 
         try:
-            PRINTER.print(content=f"\n{prompt}", color="bold_yellow")
-            PRINTER.print(content=default_message, color="cyan")
-            response = input().strip()
+            with console_prompt():
+                PRINTER.print(content=f"\n{prompt}", color="bold_yellow")
+                PRINTER.print(content=default_message, color="cyan")
+                try:
+                    response = routed_input().strip()
+                except ConsoleReadWithdrawnError:
+                    raise HookAborted(reason=ABANDONED_REASON) from None
 
             if response:
                 PRINTER.print(content="\nProcessing your input...", color="cyan")
