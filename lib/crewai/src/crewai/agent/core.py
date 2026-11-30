@@ -739,15 +739,30 @@ class Agent(BaseAgent):
         """
         get_env_context()
 
-        self.reset_tool_failures()
-
-        if self.tools_handler:
-            self.tools_handler.last_used_tool = None
+        self._reset_call_records()
 
         task_prompt = task.prompt()
         task_prompt = build_task_prompt_with_schema(task, task_prompt)
         task_prompt = format_task_with_context(task_prompt, context)
         return self._retrieve_memory_context(task, task_prompt)
+
+    def _reset_call_records(self) -> None:
+        """Clear the agent's tool failure record and last used tool for a new call.
+
+        Left as they are when this call's work has timed out and another call
+        has taken the agent since: they are that call's.
+        """
+        holder = current_execution()
+        with _executor_hand_off_lock:
+            if (
+                holder is not None
+                and holder.abandoned()
+                and self._executor_taken_by is not holder
+            ):
+                return
+            self.reset_tool_failures()
+            if self.tools_handler:
+                self.tools_handler.last_used_tool = None
 
     def _with_spreadsheets(
         self,
@@ -916,8 +931,11 @@ class Agent(BaseAgent):
             ),
         )
 
-        save_last_messages(self)
-        self._cleanup_mcp_clients()
+        if not is_abandoned():
+            # Work whose call has timed out leaves the agent's last messages
+            # and MCP clients to the calls that use them.
+            save_last_messages(self)
+            self._cleanup_mcp_clients()
 
         return result
 
@@ -1039,8 +1057,9 @@ class Agent(BaseAgent):
                 error is raised at the limit without waiting for the task's
                 work: that work keeps running in a background thread until it
                 ends by itself, and its result is discarded. It asks nothing
-                more on the console, starts no new call on an agent, and a
-                later call on this agent builds an executor of its own.
+                more on the console, starts no new task or kickoff on an
+                ``Agent``, and a later call on this agent builds an executor
+                of its own.
             ValueError: If the max execution time is not a positive integer.
             RuntimeError: If the agent execution fails for other reasons.
         """
@@ -1848,6 +1867,19 @@ class Agent(BaseAgent):
             )
             return None
 
+    def _refuse_kickoff_in_abandoned_work(self) -> None:
+        """Refuse a kickoff made inside work whose own call has timed out,
+        before it touches the agent.
+
+        Raises:
+            TimeoutError: The kickoff runs inside work whose call has timed out.
+        """
+        if is_abandoned():
+            raise TimeoutError(
+                f"Kickoff of agent '{self.role}' was not started: the call it "
+                "runs inside has timed out."
+            )
+
     def _prepare_kickoff(
         self,
         messages: str | list[LLMMessage],
@@ -1873,10 +1905,13 @@ class Agent(BaseAgent):
         """
         if spreadsheets is None:
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
-        self.reset_tool_failures()
+        # A kickoff whose enclosing call has timed out since it started leaves
+        # these to the calls that hold the agent now.
+        if not is_abandoned():
+            self.reset_tool_failures()
 
-        if self.tools_handler:
-            self.tools_handler.last_used_tool = None
+            if self.tools_handler:
+                self.tools_handler.last_used_tool = None
 
         if self.apps:
             platform_tools = self.get_platform_tools(self.apps)
@@ -2156,6 +2191,7 @@ class Agent(BaseAgent):
         Note:
             For explicit async usage outside of Flow, use kickoff_async() directly.
         """
+        self._refuse_kickoff_in_abandoned_work()
         restored = apply_checkpoint(self, from_checkpoint)
         if restored is not None:
             return restored.kickoff(  # type: ignore[no-any-return]
@@ -2540,6 +2576,7 @@ class Agent(BaseAgent):
         Returns:
             LiteAgentOutput: The result of the agent execution.
         """
+        self._refuse_kickoff_in_abandoned_work()
         restored = apply_checkpoint(self, from_checkpoint)
         if restored is not None:
             return await restored.kickoff_async(  # type: ignore[no-any-return]

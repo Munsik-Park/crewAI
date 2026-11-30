@@ -3,7 +3,8 @@ same agent after a timeout (sync and async entries), and the timed-out work's
 tool uses held to its own call's ``max_usage_count``, an install question
 of the timed-out work beside a later call's human-feedback request, and a
 coworker call of the timed-out work still preparing when a later call on that
-coworker starts.
+coworker starts: it neither takes over that call's executor, nor gives back
+its tool budget, nor puts its knowledge query into that call's prompt.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -22,6 +23,8 @@ from typing import Any
 
 from crewai import Agent, Task
 import crewai.agent.core as agent_core
+from crewai.agent.utils import handle_knowledge_retrieval
+from crewai.core.abandoned_work import close_execution, flag_execution, open_execution
 from crewai.core.providers import console_input
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.event_context import _event_id_stack, get_last_event_id
@@ -583,4 +586,176 @@ def test_later_call_on_coworker_is_not_taken_over_by_a_preparing_timed_out_call(
         thread_b.join(HOLD)
         _wait_until(lambda: bool(bone))
         time.sleep(0.5)
+        crewai_event_bus.flush()
+
+
+def test_later_call_tool_budget_is_kept_when_a_preparing_timed_out_call_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's tool runs a call on coworker B (BONE) that is still preparing at A's
+    deadline. A later call on B (BTWO) uses B's tool, whose
+    ``max_usage_count`` is 1; BONE then builds its executor and reaches its
+    model call; BTWO asks for the tool again. The tool has run once in BTWO's
+    call: BONE's build does not give BTWO's budget back."""
+    gate, preparing, bone_asked = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    btwo_between, btwo_go = threading.Event(), threading.Event()
+    retrieve = agent_core.handle_knowledge_retrieval
+
+    def held_retrieval(agent: Agent, task: Task, *args: Any, **kwargs: Any) -> Any:
+        if task.description.startswith("BONE"):
+            preparing.set()
+            gate.wait(HOLD)
+        return retrieve(agent, task, *args, **kwargs)
+
+    monkeypatch.setattr(agent_core, "handle_knowledge_retrieval", held_retrieval)
+
+    def bone_reply() -> str:
+        bone_asked.set()
+        return "answer-BONE"
+
+    def btwo_second() -> list[SimpleNamespace]:
+        btwo_between.set()
+        btwo_go.wait(HOLD)
+        return [_tool_call("counted_tool")]
+
+    counted = CountedTool(max_usage_count=1)
+    b_llm = NativeScriptedLLM(
+        {
+            "BONE": [bone_reply],
+            "BTWO": [[_tool_call("counted_tool")], btwo_second, "answer-BTWO"],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[counted],
+        cache=False,
+        verbose=False,
+    )
+    bone: dict[str, Any] = {}
+
+    class CallCoworker(BaseTool):
+        name: str = "call_coworker"
+        description: str = "Runs a call on the coworker."
+
+        def _run(self) -> str:
+            try:
+                bone["result"] = coworker.execute_task(_task(coworker, "BONE"))
+            except BaseException as e:
+                bone["raised"] = e
+            return "done"
+
+    a_llm = ScriptedLLM({"ATASK": [_action("call_coworker"), _final("answer-A")]})
+    agent = _agent(a_llm, [CallCoworker()])
+    btwo: dict[str, Any] = {}
+
+    def run_btwo() -> None:
+        try:
+            btwo["result"] = coworker.execute_task(_task(coworker, "BTWO"))
+        except BaseException as e:
+            btwo["raised"] = e
+
+    thread_b = threading.Thread(target=run_btwo, daemon=True)
+    try:
+        with pytest.raises(TimeoutError):
+            agent.execute_task(_task(agent, "ATASK"))
+        assert preparing.is_set(), "BONE should be preparing at the deadline"
+
+        thread_b.start()
+        assert btwo_between.wait(HOLD), "BTWO did not use its tool"
+        assert counted.ran == 1
+        gate.set()
+        assert bone_asked.wait(HOLD), "BONE did not build and reach its model call"
+        btwo_go.set()
+        thread_b.join(HOLD)
+
+        assert btwo.get("result") == "answer-BTWO", repr(btwo)
+        assert counted.ran == 1, "BTWO's tool ran beyond its max_usage_count"
+        assert b_llm.calls_for("BTWO") == 3
+        assert _wait_until(lambda: bool(bone)), "BONE did not end"
+        assert bone.get("result") == "answer-BONE", repr(bone)
+    finally:
+        for event in (gate, btwo_go):
+            event.set()
+        thread_b.join(HOLD)
+        _wait_until(lambda: bool(bone))
+        time.sleep(0.5)
+        crewai_event_bus.flush()
+
+
+def test_later_call_prompt_holds_only_its_own_knowledge_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call of timed-out work (BONE) retrieves knowledge on coworker B while
+    a later call on B (BTWO) is in its agent-knowledge query. BTWO's prompt
+    holds the crew knowledge found for its own query, and B's recorded query
+    stays BTWO's."""
+    coworker = Agent(
+        role="coworker", goal="g", backstory="b", llm=ScriptedLLM({}), verbose=False
+    )
+    object.__setattr__(coworker, "knowledge", object())
+    monkeypatch.setattr(
+        Agent,
+        "_get_knowledge_search_query",
+        lambda self, task_prompt, task: "Q-" + task.description.split()[0],
+    )
+    btwo_querying, bone_done = threading.Event(), threading.Event()
+
+    def agent_query(queries: list[str], **kwargs: Any) -> list[dict[str, str]]:
+        if queries == ["Q-BTWO"]:
+            btwo_querying.set()
+            bone_done.wait(HOLD)
+        return [{"content": f"agent-know({queries[0]})"}]
+
+    def crew_query(queries: list[str], **kwargs: Any) -> list[dict[str, str]]:
+        return [{"content": f"crew-know({queries[0]})"}]
+
+    prompts: dict[str, str] = {}
+
+    def retrieve(name: str, timed_out: bool) -> None:
+        tokens = []
+        if timed_out:
+            parent, token = open_execution("ATASK do it")
+            tokens.append(token)
+            flag_execution(parent)
+        _, token = open_execution(f"{name} do it")
+        tokens.append(token)
+        try:
+            prompts[name] = handle_knowledge_retrieval(
+                coworker,
+                _task(coworker, name),
+                f"<{name} do it>",
+                {},
+                agent_query,
+                crew_query,
+            )
+        finally:
+            for token in reversed(tokens):
+                close_execution(token)
+
+    thread_btwo = threading.Thread(target=retrieve, args=("BTWO", False), daemon=True)
+    thread_bone = threading.Thread(target=retrieve, args=("BONE", True), daemon=True)
+    try:
+        thread_btwo.start()
+        assert btwo_querying.wait(HOLD), "BTWO did not reach its knowledge query"
+        thread_bone.start()
+        thread_bone.join(HOLD)
+        assert "BONE" in prompts, "BONE's retrieval did not end"
+        bone_done.set()
+        thread_btwo.join(HOLD)
+
+        assert "crew-know(Q-BTWO)" in prompts.get("BTWO", ""), repr(prompts)
+        assert "Q-BONE" not in prompts["BTWO"], repr(prompts)
+        assert "crew-know(Q-BONE)" in prompts["BONE"], repr(prompts)
+        assert coworker.knowledge_search_query == "Q-BTWO"
+    finally:
+        bone_done.set()
+        thread_bone.join(HOLD)
+        thread_btwo.join(HOLD)
         crewai_event_bus.flush()

@@ -27,6 +27,7 @@ from crewai.agents.parser import (
     OutputParserError,
     parse,
 )
+from crewai.core.abandoned_work import is_abandoned
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.llm_events import (
     ContextWindowSummarizationCompletedEvent,
@@ -193,12 +194,16 @@ def parse_tools(tools: list[BaseTool]) -> list[CrewStructuredTool]:
         ValueError: If a tool is not a CrewStructuredTool or BaseTool.
     """
     tools_list: list[CrewStructuredTool] = []
+    # Work whose call has timed out counts its tool uses on its own (see
+    # crewai.core.abandoned_work), so it leaves the count that each tool object
+    # shares with other calls as it is.
+    reset_shared_count = not is_abandoned()
 
     for tool in tools:
         if isinstance(tool, CrewAITool):
             structured_tool = tool.to_structured_tool()
             structured_tool.current_usage_count = 0
-            if structured_tool._original_tool:
+            if structured_tool._original_tool and reset_shared_count:
                 structured_tool._original_tool.current_usage_count = 0
             tools_list.append(structured_tool)
         else:
