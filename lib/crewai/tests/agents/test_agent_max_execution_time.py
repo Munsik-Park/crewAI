@@ -9,7 +9,7 @@ clears that call's last used tool and failure record. A kickoff the timed-out
 work runs keeps off a later call on its agent, and one it would start after
 the timeout is refused. A kickoff inside an execution, with or without a
 time limit, starts the agent's failure record and last used tool afresh when
-no other call on the agent is running.
+no other call on the agent is running; one outside any execution always does.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -1060,6 +1060,73 @@ def test_kickoff_inside_an_execution_with_no_limit_clears_the_agents_records() -
 def test_kickoff_inside_an_execution_with_a_limit_clears_the_agents_records() -> None:
     """A's call has a time limit it never reaches."""
     _kickoff_after_a_failing_call(60)
+
+
+def test_kickoff_outside_any_execution_clears_the_agents_records_while_a_call_runs() -> (
+    None
+):
+    """A call X on C records a tool failure and waits in a tool. A kickoff of
+    C made outside any execution prepares meanwhile, then lets X end, and
+    fails nothing itself. It starts C's failure record and last used tool
+    afresh, so afterwards the failure record is the kickoff's."""
+    holding, release = threading.Event(), threading.Event()
+
+    class HoldTool(BaseTool):
+        name: str = "hold_tool"
+        description: str = "Waits for its release."
+
+        def _run(self) -> str:
+            holding.set()
+            release.wait(HOLD)
+            return "HELD"
+
+    x_out: dict[str, Any] = {}
+    at_first_step: dict[str, Any] = {}
+
+    def k_first() -> str:
+        at_first_step["failed"] = _failed_tools(coworker)
+        at_first_step["last_used"] = _last_used(coworker)
+        release.set()
+        thread_x.join(HOLD)
+        return _final("answer-K")
+
+    c_llm = ScriptedLLM(
+        {
+            "XTASK": [_action("fail_tool"), _action("hold_tool"), _final("answer-X")],
+            "KTASK": [k_first],
+        }
+    )
+    coworker = Agent(
+        role="c",
+        goal="g",
+        backstory="b",
+        llm=c_llm,
+        tools=[FailingTool(), HoldTool()],
+        cache=False,
+        verbose=False,
+    )
+
+    def run_x() -> None:
+        try:
+            x_out["result"] = coworker.execute_task(_task(coworker, "XTASK"))
+        except BaseException as e:
+            x_out["raised"] = e
+
+    thread_x = threading.Thread(target=run_x, daemon=True)
+    try:
+        thread_x.start()
+        assert holding.wait(HOLD), "X did not reach its waiting tool"
+        assert _failed_tools(coworker) == ["fail_tool"]
+
+        assert current_execution() is None
+        assert str(coworker.kickoff("KTASK do it")) == "answer-K"
+        assert x_out.get("result") == "answer-X", repr(x_out)
+        assert at_first_step == {"failed": [], "last_used": None}, at_first_step
+        assert coworker.last_tool_failures == []
+    finally:
+        release.set()
+        thread_x.join(HOLD)
+        crewai_event_bus.flush()
 
 
 def _raised(call: Callable[[], Any]) -> BaseException | None:

@@ -1927,14 +1927,16 @@ class Agent(BaseAgent):
         """
         if spreadsheets is None:
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
-        # A kickoff inside an execution runs on a tools handler of its own.
-        # It starts the agent's records afresh unless its work has timed out
-        # or another call on the agent is running: the records are then that
-        # call's.
+        # A kickoff starts the agent's records afresh. One inside an execution
+        # runs on a tools handler of its own, and leaves the records alone when
+        # its work has timed out or another call on the agent is running: the
+        # records are then that call's.
         holder = current_execution()
         in_execution = holder is not None
         with _executor_hand_off_lock:
-            if not is_abandoned(holder) and not self._runs_another_call(holder):
+            if not in_execution or (
+                not is_abandoned(holder) and not self._runs_another_call(holder)
+            ):
                 self.reset_tool_failures()
 
                 if self.tools_handler:
