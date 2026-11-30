@@ -1970,7 +1970,9 @@ class Agent(BaseAgent):
         # A kickoff starts the agent's records afresh and runs on a tools
         # handler of its own. One inside an execution leaves the records alone
         # while another call on the agent is running whose work has not timed
-        # out: they are then that call's. It resumes the agent's executor only
+        # out: they are then that call's, and it also leaves the tools handler
+        # alone while another running call is on the agent's executor, even
+        # one whose work has timed out. It resumes the agent's executor only
         # when no other running call is on it.
         holder = current_execution()
         in_execution = holder is not None
@@ -1979,7 +1981,9 @@ class Agent(BaseAgent):
             if not in_execution or not self._runs_another_live_call(holder):
                 self.reset_tool_failures()
 
-                if self.tools_handler:
+                if self.tools_handler and (
+                    not in_execution or not self._executor_held_by_another_call(holder)
+                ):
                     self.tools_handler.last_used_tool = None
             may_resume = not self._executor_held_by_another_call(holder)
         tools_handler = self._fresh_tools_handler()

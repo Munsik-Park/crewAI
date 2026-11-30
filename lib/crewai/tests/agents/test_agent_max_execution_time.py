@@ -19,7 +19,9 @@ the executor a running call is on alone; a kickoff does not resume an
 executor the timed-out work runs on; and a later call on a coworker that a
 call of the timed-out work still runs on reports none of that call's tool
 failures as its own, and, when it starts before the deadline and prepares
-after it, leaves the last used tool of the handler that call runs on.
+after it, leaves the last used tool of the handler that call runs on; so does
+a kickoff on that coworker made inside another execution that reaches its
+reset after the deadline.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -2018,4 +2020,99 @@ def test_later_call_preparing_after_the_deadline_leaves_a_timed_out_calls_last_t
         hold.gate.set()
         if later is not None:
             later.join(HOLD)
+        _end_coworker_work(work, go)
+
+
+@pytest.mark.parametrize("entry", ["kickoff", "kickoff_async", "akickoff"])
+def test_kickoff_inside_an_execution_resetting_after_the_deadline_leaves_a_timed_out_calls_last_tool(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A's call on coworker B (BONE) uses ``counted_tool`` and waits in its
+    next model step. Before A's deadline, a call of another agent (XTASK) runs
+    a tool that makes a kickoff of B. The kickoff lets go of nothing, since
+    BONE is live, and is then held until A has timed out before it goes on to
+    reset B's records. BONE then asks for ``counted_tool`` again with the same
+    arguments: the repeated call is still stopped, so the tool has run once."""
+    in_step, go = threading.Event(), threading.Event()
+    seen: dict[str, Any] = {}
+    let_go = agent_core.Agent._let_go_of_abandoned_executor
+
+    def held_let_go(agent: Agent, holder: Any) -> None:
+        let_go(agent, holder)
+        if (
+            agent is coworker
+            and holder is not None
+            and holder.label.startswith("XTASK")
+            and "taker" not in seen
+        ):
+            taker = agent._executor_taken_by
+            seen["taker"] = getattr(taker, "label", None)
+            seen["abandoned at let-go"] = taker is not None and taker.abandoned()
+            seen["abandoned at reset"] = taker is not None and _wait_until(
+                taker.abandoned
+            )
+
+    monkeypatch.setattr(agent_core.Agent, "_let_go_of_abandoned_executor", held_let_go)
+
+    def bone_second_step() -> str:
+        in_step.set()
+        go.wait(HOLD)
+        return _action("counted_tool")
+
+    counted = CountedTool()
+    b_llm = ScriptedLLM(
+        {
+            "BONE": [_action("counted_tool"), bone_second_step, _final("answer-C")],
+            "KTASK": [_final("answer-K")],
+        }
+    )
+    coworker = Agent(
+        role="coworker",
+        goal="g",
+        backstory="b",
+        llm=b_llm,
+        tools=[counted],
+        cache=False,
+        verbose=False,
+    )
+    kicked: dict[str, Any] = {}
+
+    class KickCoworker(BaseTool):
+        name: str = "kick_coworker"
+        description: str = "Runs a kickoff of the coworker."
+
+        def _run(self) -> str:
+            kicked["result"] = _kick_off(coworker, entry, "KTASK do it")
+            return "kicked"
+
+    caller = Agent(
+        role="caller",
+        goal="g",
+        backstory="b",
+        llm=ScriptedLLM({"XTASK": [_action("kick_coworker"), _final("answer-X")]}),
+        tools=[KickCoworker()],
+        cache=False,
+        verbose=False,
+    )
+    work = _a_calling_bone(coworker, PRE_DEADLINE_LIMIT)
+    try:
+        work.start()
+        assert in_step.wait(HOLD), "BONE did not reach its second step"
+        assert counted.ran == 1
+        assert not work.ended.is_set(), "the kickoff should start before the deadline"
+
+        assert caller.execute_task(_task(caller, "XTASK")) == "answer-X"
+
+        assert str(kicked.get("result")) == "answer-K", repr(kicked)
+        assert str(seen.get("taker", "")).startswith("BONE"), repr(seen)
+        assert seen["abandoned at let-go"] is False
+        assert seen["abandoned at reset"] is True
+        assert work.ended.wait(HOLD), "A's call did not end"
+        assert isinstance(work.a.get("raised"), TimeoutError), repr(work.a)
+        assert not work.bone, "BONE should still run after the kickoff"
+
+        go.set()
+        assert _wait_until(lambda: bool(work.bone), HOLD + 4), "BONE did not end"
+        assert counted.ran == 1
+    finally:
         _end_coworker_work(work, go)
