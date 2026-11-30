@@ -1535,7 +1535,10 @@ class Agent(BaseAgent):
         call, runs on an executor of its own and leaves the agent's alone. A
         build made outside any execution while another call runs on the
         agent's executor leaves that call's executor alone and gives the agent
-        a new one.
+        a new one. A build made inside a call on another agent (a crew set up,
+        or a message sent, from that call's work) is no call on this agent: it
+        records nothing on that call, names it as no taker, and leaves the
+        agent's executor alone where that call could not take it.
         """
         configured_tools = tools if tools is not None else self.tools or []
         raw_tools = self._add_skill_loader_tool(list(configured_tools), task=task)
@@ -1546,12 +1549,20 @@ class Agent(BaseAgent):
         holder = current_execution()
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
+            own_call = (
+                holder
+                if holder is not None
+                and any(call is holder for call in self._running_calls)
+                else None
+            )
             if holder is not None and (
                 holder.abandoned() or self._executor_held_by_another_call(holder)
             ):
                 # Work that has timed out takes nothing of the agent's, and an
                 # executor another running call is on stays that call's.
-                holder.executor = self._new_agent_executor(
+                if own_call is None:
+                    return
+                own_call.executor = self._new_agent_executor(
                     task,
                     parsed_tools,
                     raw_tools,
@@ -1567,8 +1578,8 @@ class Agent(BaseAgent):
                 self.agent_executor = None
                 self._executor_taken_by = None
                 self.tools_handler = self._fresh_tools_handler()
-            if holder is not None:
-                self._executor_taken_by = holder
+            if own_call is not None:
+                self._executor_taken_by = own_call
             if self.agent_executor is not None:
                 self._update_executor_parameters(
                     task=task,
@@ -1588,8 +1599,8 @@ class Agent(BaseAgent):
                     rpm_limit_fn,
                     self.tools_handler,
                 )
-            if holder is not None:
-                holder.executor = self.agent_executor
+            if own_call is not None:
+                own_call.executor = self.agent_executor
 
     def _new_agent_executor(
         self,

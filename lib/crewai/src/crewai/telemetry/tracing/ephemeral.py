@@ -127,17 +127,17 @@ class EphemeralSpanBuffer(SpanExporter):
                 )
             if not buffered:
                 return
+            if is_abandoned():
+                # The run's agent call has timed out: nobody is asked, the
+                # first run is not recorded as answered, nothing is shared.
+                logger.info("Ephemeral trace of timed-out work discarded")
+                return
             # A host's consent callback stays authoritative — it is policy, and
             # an embedder may answer no for reasons of its own. What it replaces
             # is the PROMPT, and a prompt is what a user who turned tracing on
             # has already answered: CREWAI_TRACING_ENABLED, or tracing=True, is
             # the yes. (A callback that opens its own prompt — the TUI's modal —
             # asks `tracing_asked_for()` for itself.)
-            if is_abandoned():
-                # The run's agent call has timed out: nobody is asked, the
-                # first run is not recorded as answered, nothing is shared.
-                logger.info("Ephemeral trace of timed-out work discarded")
-                return
             consent = self._consent or _trace_consent.get()
             approved = (
                 consent()

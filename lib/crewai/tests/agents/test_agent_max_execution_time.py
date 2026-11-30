@@ -21,7 +21,9 @@ call of the timed-out work still runs on reports none of that call's tool
 failures as its own, and, when it starts before the deadline and prepares
 after it, leaves the last used tool of the handler that call runs on; so does
 a kickoff on that coworker made inside another execution that reaches its
-reset after the deadline.
+reset after the deadline. A call whose tool runs a crew on another agent, or
+sends that agent a message, keeps its own last messages, with or without a
+time limit.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -2116,3 +2118,54 @@ def test_kickoff_inside_an_execution_resetting_after_the_deadline_leaves_a_timed
         assert counted.ran == 1
     finally:
         _end_coworker_work(work, go)
+
+
+@pytest.mark.parametrize("max_execution_time", [None, 60])
+@pytest.mark.parametrize("nested", ["crew_kickoff", "message"])
+def test_call_running_another_agent_from_a_tool_keeps_its_own_last_messages(
+    nested: str, max_execution_time: int | None
+) -> None:
+    """A tool of A's call runs a crew on B, or sends B a message; A's limit, if
+    any, is never reached. A's last messages, and its task's output messages,
+    are A's conversation, not B's."""
+    b_llm = ScriptedLLM({"BTASK": [_final("answer-B")]})
+    coworker = Agent(
+        role="b", goal="g", backstory="b", llm=b_llm, cache=False, verbose=False
+    )
+
+    class RunB(BaseTool):
+        name: str = "run_b"
+        description: str = "Runs B."
+
+        def _run(self) -> str:
+            if nested == "message":
+                return coworker.message("BTASK do it")
+            crew = Crew(agents=[coworker], tasks=[_task(coworker, "BTASK")])
+            return str(crew.kickoff().raw)
+
+    a_llm = ScriptedLLM({"ATASK": [_action("run_b"), _final("answer-A")]})
+    agent = Agent(
+        role="a",
+        goal="g",
+        backstory="b",
+        llm=a_llm,
+        tools=[RunB()],
+        max_execution_time=max_execution_time,
+        cache=False,
+        verbose=False,
+    )
+    try:
+        output = _task(agent, "ATASK").execute_sync(agent=agent)
+        assert output.raw == "answer-A"
+        assert b_llm.calls_for("BTASK") == 1
+
+        def text(messages: Any) -> str:
+            return " ".join(str(m.get("content")) for m in messages or [])
+
+        assert "ATASK do it" in text(agent.last_messages)
+        assert "BTASK do it" not in text(agent.last_messages)
+        assert "ATASK do it" in text(output.messages)
+        assert "BTASK do it" not in text(output.messages)
+        assert "answer-B" in text(agent.last_messages)
+    finally:
+        crewai_event_bus.flush()
