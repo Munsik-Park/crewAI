@@ -275,6 +275,8 @@ class Agent(BaseAgent):
     # agent's executor; an executor taken by work whose call has timed out is
     # not reused by a later call.
     _executor_taken_by: ExecutionHolder | None = PrivateAttr(default=None)
+    # The executions of this agent whose call has not yet returned.
+    _running_calls: list[ExecutionHolder] = PrivateAttr(default_factory=list)
     # The construction-time ``llm_overlay`` read happened; see post_init_setup.
     _overlay_read: bool = PrivateAttr(default=False)
     # The llm the agent was declared with, resolved before any overlay read: what
@@ -1077,11 +1079,11 @@ class Agent(BaseAgent):
         tools: list[BaseTool] | None,
         spreadsheets: SpreadsheetInputs,
     ) -> Any:
-        token = self._enter_execution(task)
+        holder, token = self._enter_execution(task)
         try:
             return self._execute_task_in_execution(task, context, tools, spreadsheets)
         finally:
-            close_execution(token)
+            self._exit_execution(holder, token)
 
     def _execute_task_in_execution(
         self,
@@ -1142,7 +1144,9 @@ class Agent(BaseAgent):
 
         return self._finalize_task_execution(task, result)
 
-    def _enter_execution(self, task: Task) -> contextvars.Token[ExecutionHolder | None]:
+    def _enter_execution(
+        self, task: Task
+    ) -> tuple[ExecutionHolder, contextvars.Token[ExecutionHolder | None]]:
         """Open this call's execution holder and claim the agent's executor.
 
         A call made inside work whose own call has timed out is refused before
@@ -1150,7 +1154,7 @@ class Agent(BaseAgent):
         such work is left to that work, and this call builds its own.
 
         Returns:
-            The token that closes the holder.
+            The holder, and the token that closes it.
 
         Raises:
             TimeoutError: The call runs inside work whose call has timed out.
@@ -1160,13 +1164,29 @@ class Agent(BaseAgent):
                 f"Task '{task.description}' was not started: the call it runs "
                 "inside has timed out."
             )
-        holder, token = open_execution(
-            str(task.description), limited=self.max_execution_time is not None
-        )
+        holder, token = open_execution(str(task.description))
         with _executor_hand_off_lock:
             self._let_go_of_abandoned_executor(holder)
             self._executor_taken_by = holder
-        return token
+            self._running_calls.append(holder)
+        return holder, token
+
+    def _exit_execution(
+        self, holder: ExecutionHolder, token: contextvars.Token[ExecutionHolder | None]
+    ) -> None:
+        """Close the holder ``_enter_execution`` opened, as the call returns."""
+        with _executor_hand_off_lock:
+            self._running_calls.remove(holder)
+        close_execution(token)
+
+    def _runs_another_call(self, holder: ExecutionHolder | None) -> bool:
+        """Whether a call on this agent is running that the work of ``holder``
+        is not part of. Call with ``_executor_hand_off_lock`` held."""
+        own: list[ExecutionHolder] = []
+        while holder is not None:
+            own.append(holder)
+            holder = holder.parent
+        return any(all(call is not h for h in own) for call in self._running_calls)
 
     def _let_go_of_abandoned_executor(self, holder: ExecutionHolder | None) -> None:
         """Drop the executor and tools handler when another call that has
@@ -1307,13 +1327,13 @@ class Agent(BaseAgent):
         tools: list[BaseTool] | None,
         spreadsheets: SpreadsheetInputs,
     ) -> Any:
-        token = self._enter_execution(task)
+        holder, token = self._enter_execution(task)
         try:
             return await self._aexecute_task_in_execution(
                 task, context, tools, spreadsheets
             )
         finally:
-            close_execution(token)
+            self._exit_execution(holder, token)
 
     async def _aexecute_task_in_execution(
         self,
@@ -1908,16 +1928,17 @@ class Agent(BaseAgent):
         if spreadsheets is None:
             spreadsheets = read_spreadsheet_inputs(kickoff_input_text(messages))
         # A kickoff inside an execution runs on a tools handler of its own.
-        # When that work may time out, the kickoff may become part of
-        # timed-out work, so it also leaves the agent's records to the other
-        # calls on the agent.
+        # It starts the agent's records afresh unless its work has timed out
+        # or another call on the agent is running: the records are then that
+        # call's.
         holder = current_execution()
         in_execution = holder is not None
-        if holder is None or not holder.may_time_out():
-            self.reset_tool_failures()
+        with _executor_hand_off_lock:
+            if not is_abandoned(holder) and not self._runs_another_call(holder):
+                self.reset_tool_failures()
 
-            if self.tools_handler:
-                self.tools_handler.last_used_tool = None
+                if self.tools_handler:
+                    self.tools_handler.last_used_tool = None
         tools_handler = (
             self._fresh_tools_handler() if in_execution else self.tools_handler
         )

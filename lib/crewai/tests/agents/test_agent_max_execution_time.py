@@ -7,8 +7,9 @@ coworker starts: it neither takes over that call's executor, nor gives back
 its tool budget, nor puts its knowledge query into that call's prompt, nor
 clears that call's last used tool and failure record. A kickoff the timed-out
 work runs keeps off a later call on its agent, and one it would start after
-the timeout is refused. A kickoff inside an execution with no time limit
-anywhere starts the agent's failure record and last used tool afresh.
+the timeout is refused. A kickoff inside an execution, with or without a
+time limit, starts the agent's failure record and last used tool afresh when
+no other call on the agent is running.
 
 Offline: a scripted model and plain tools. A tool that outlasts the limit
 waits on an event the test releases, and every test waits for the work it
@@ -998,10 +999,10 @@ def test_kickoff_running_in_timed_out_work_keeps_off_a_later_call(
         crewai_event_bus.flush()
 
 
-def test_kickoff_inside_an_execution_with_no_limit_clears_the_agents_records() -> None:
-    """With no time limit anywhere, C's call records a tool failure; then a
-    tool of A's call kicks off C, which fails nothing. Read outside an
-    execution, C's failure record and last used tool are the kickoff's."""
+def _kickoff_after_a_failing_call(max_execution_time: int | None) -> None:
+    """C's call records a tool failure; then a tool of A's call (with the
+    given limit, never reached) kicks off C, which fails nothing. Read outside
+    an execution, C's failure record and last used tool are the kickoff's."""
     c_llm = ScriptedLLM(
         {
             "CONE": [_action("fail_tool"), _final("answer-CONE")],
@@ -1034,6 +1035,7 @@ def test_kickoff_inside_an_execution_with_no_limit_clears_the_agents_records() -
         backstory="b",
         llm=a_llm,
         tools=[KickOff()],
+        max_execution_time=max_execution_time,
         cache=False,
         verbose=False,
     )
@@ -1048,6 +1050,16 @@ def test_kickoff_inside_an_execution_with_no_limit_clears_the_agents_records() -
         assert _last_used(coworker) is None
     finally:
         crewai_event_bus.flush()
+
+
+def test_kickoff_inside_an_execution_with_no_limit_clears_the_agents_records() -> None:
+    """No time limit anywhere."""
+    _kickoff_after_a_failing_call(None)
+
+
+def test_kickoff_inside_an_execution_with_a_limit_clears_the_agents_records() -> None:
+    """A's call has a time limit it never reaches."""
+    _kickoff_after_a_failing_call(60)
 
 
 def _raised(call: Callable[[], Any]) -> BaseException | None:
