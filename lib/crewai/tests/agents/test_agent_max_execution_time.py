@@ -1175,7 +1175,12 @@ def test_coworker_own_timeout_inside_abandoned_work_keeps_later_run_executor(
 
     if delegated == "delegated_after":
         manager_call.release.set()  # the work delegates SUB now, after its timeout
-        assert sub_tool.reached.wait(BOUND_S), "SUB was never delegated"
+    assert sub_tool.reached.wait(BOUND_S), "SUB was never delegated"
+    # SUB's timed wait has begun with the worker's limit of 2 s, and SUB keeps that
+    # limit: execute_task reads the field once, and a TimeoutError is not retried.
+    # The later run gets a limit above every bound the test waits on, so its own
+    # limit cannot race SUB's, which may end only milliseconds before it.
+    worker.max_execution_time = 30
     output = make_task("WORKER-OWN-TASK", worker).execute_sync(agent=worker, tools=[plain_tool()])
     assert sub_timed_out.is_set(), "SUB's own timeout did not come during the later run"
     assert sub_tool.holding, "SUB ended before the later run returned"
@@ -1732,6 +1737,13 @@ def test_training_records_nothing_after_timeout(
     crew = Crew(agents=[agent], tasks=[make_task("TRAIN-TASK", agent)])
     token = None
     if how == "default_prompt_withdrawn":
+        # The release right after TimeoutError completes the prompt's pending read
+        # within one wait slice of the abandonment flag. So this also catches a
+        # withdrawn prompt that takes a completed read before it checks whether its
+        # run is abandoned: the line becomes its answer, and the work calls the LLM
+        # again. It catches that order whenever the release lands within the slice;
+        # placing the line there by construction would need a pause point in the
+        # production code.
         feeder = harness.feeder(monkeypatch)
         blocked: Callable[[], bool] = lambda: feeder.pending == 1  # noqa: E731
     elif how == "custom_provider_answers_late":
