@@ -77,20 +77,46 @@ def _run_abandoned() -> bool:
 
 _SLICE = 0.1
 
+_NOTICE_READ_PENDING = (
+    "This feedback prompt was withdrawn: its run stopped waiting for it, and the "
+    "task's current answer stands. The next line typed at the console is discarded, "
+    "and crewAI's next prompt is shown after it."
+)
+_NOTICE_READ_DONE = (
+    "This feedback prompt was withdrawn: its run stopped waiting for it, and the "
+    "task's current answer stands. The line typed for it is discarded."
+)
+_DISCARD_CONFIRMATION = (
+    "The line typed after the withdrawn feedback prompt was discarded; "
+    "no prompt received it."
+)
+
 
 class _SharedRead:
-    """One ``input()`` call on a daemon thread, for whichever prompt holds the turn."""
+    """One ``input()`` call on a daemon thread, the answer of the prompt that started it.
 
-    __slots__ = ("done", "error", "line")
+    ``withdrawn`` is set when that prompt leaves without taking it: its line is then
+    discarded when it comes. ``left`` is set once that prompt has given up the turn,
+    after any notice it printed. ``say`` prints a message on the console.
+    """
 
-    def __init__(self) -> None:
+    __slots__ = ("done", "error", "left", "line", "say", "withdrawn")
+
+    def __init__(self, say: Callable[[str], None] | None) -> None:
         self.done = False
         self.line: str | None = None
         self.error: BaseException | None = None
+        self.withdrawn = False
+        self.left = False
+        self.say = say
 
 
 class _ConsoleTurn:
-    """crewAI's sync console prompts take the console one at a time, in arrival order."""
+    """crewAI's sync console prompts take the console one at a time, in arrival order.
+
+    No prompt takes the turn while a withdrawn read is pending, so a line typed for
+    a withdrawn prompt is never another prompt's answer.
+    """
 
     def __init__(self) -> None:
         self.cond = threading.Condition()
@@ -98,92 +124,133 @@ class _ConsoleTurn:
         self.holder: object | None = None
         self.shared: _SharedRead | None = None
 
-    def _start_shared_read(self) -> _SharedRead:
-        read = _SharedRead()
+    def _blocked(self, me: object) -> bool:
+        read = self.shared
+        return (
+            self.holder is not None
+            or self.waiting[0] is not me
+            or (read is not None and read.withdrawn)
+        )
+
+    def _start_shared_read(self, say: Callable[[str], None] | None) -> _SharedRead:
+        read = _SharedRead(say)
 
         def reader() -> None:
             line: str | None = None
             error: BaseException | None = None
             try:
                 line = input()
-            except BaseException as e:  # handed to the prompt that holds the turn
+            except BaseException as e:  # re-raised by the prompt that started the read
                 error = e
             with self.cond:
-                if self.holder is None:
-                    # No prompt waits for it: the line is discarded.
-                    self.shared = None
-                else:
+                if not read.withdrawn:
                     read.line, read.error, read.done = line, error, True
-                self.cond.notify_all()
+                    self.cond.notify_all()
+                    return
+                # Discarded. A typed line is confirmed after the prompt's notice;
+                # the hold on later prompts ends only once that is printed.
+                confirm = error is None and read.say is not None
+                while confirm and not read.left:
+                    self.cond.wait(_SLICE)
+            try:
+                if confirm and read.say is not None:
+                    read.say(_DISCARD_CONFIRMATION)
+            finally:
+                with self.cond:
+                    if self.shared is read:
+                        self.shared = None
+                    self.cond.notify_all()
 
         self.shared = read
         threading.Thread(target=reader, name="crewai-console-read", daemon=True).start()
         return read
 
-    def _drop_unclaimed_line(self) -> None:
-        """Discard a line that came in when no prompt is left to take it."""
-        read = self.shared
-        if self.holder is None and not self.waiting and read is not None and read.done:
+    def _leave(self, read: _SharedRead | None) -> None:
+        """The prompt that started ``read`` leaves without taking it."""
+        if read is None or self.shared is not read:
+            return
+        if read.done:
             self.shared = None
+        else:
+            read.withdrawn = True
 
-    def prompt(self, show: Callable[[], None], withdrawable: bool) -> str:
+    def prompt(
+        self,
+        show: Callable[[], None],
+        withdrawable: bool,
+        say: Callable[[str], None] | None = None,
+    ) -> str:
         """Show a prompt on its turn and return the line typed for it.
 
-        A withdrawable prompt raises ``_Withdrawn`` once its run is abandoned,
-        whether it is still waiting for its turn or already reading, and a line
-        that arrives after that is never its answer. A read it started stays
-        pending, and its line goes to the next prompt waiting for the turn, if
-        any. Every wait is made in short slices, so a pending
-        ``KeyboardInterrupt`` is raised in the waiting thread.
+        A prompt that cannot be withdrawn reads with ``input()`` on its own thread.
+        A withdrawable prompt reads through a shared read, and raises
+        ``_Withdrawn`` once its run is abandoned, whether it is still waiting for
+        its turn or already shown; no line becomes its answer after that. If it
+        was shown, it prints a notice through ``say`` before it gives up the turn.
+        The read it leaves is discarded: at once if its line has come, otherwise
+        when the line comes, and then a confirmation is printed. Until then no
+        prompt takes the turn. Every wait is made in short slices, so a pending
+        ``KeyboardInterrupt`` is raised in the waiting thread, which then gives up
+        its place.
         """
         me = object()
         with self.cond:
             self.waiting.append(me)
             try:
-                while self.holder is not None or self.waiting[0] is not me:
+                while self._blocked(me):
                     if withdrawable and _run_abandoned():
                         raise _Withdrawn
                     self.cond.wait(_SLICE)
             except BaseException:
                 self.waiting.remove(me)
-                self._drop_unclaimed_line()
                 self.cond.notify_all()
                 raise
             self.waiting.popleft()
             self.holder = me
+        read: _SharedRead | None = None
+        taken = False
         try:
             if withdrawable and _run_abandoned():
                 raise _Withdrawn
             show()
-            with self.cond:
-                direct = self.shared is None and not withdrawable
-                if not direct and self.shared is None:
-                    self._start_shared_read()
-            if direct:
+            if not withdrawable:
                 return input()
             with self.cond:
+                read = self._start_shared_read(say)
                 while True:
-                    if withdrawable and _run_abandoned():
-                        raise _Withdrawn
-                    read = self.shared
-                    if read is not None and read.done:
+                    if _run_abandoned():
+                        pending = not read.done
+                        self._leave(read)
+                        break
+                    if read.done:
+                        taken = True
                         self.shared = None
                         if read.error is not None:
                             raise read.error
                         return read.line or ""
                     self.cond.wait(_SLICE)
+            if say is not None:
+                say(_NOTICE_READ_PENDING if pending else _NOTICE_READ_DONE)
+            raise _Withdrawn
         finally:
             with self.cond:
+                if not taken:
+                    self._leave(read)
+                if read is not None:
+                    read.left = True
                 self.holder = None
-                self._drop_unclaimed_line()
                 self.cond.notify_all()
 
 
 _console_turn = _ConsoleTurn()
 
 
-def _console_prompt(show: Callable[[], None], withdrawable: bool) -> str:
-    return _console_turn.prompt(show, withdrawable)
+def _console_prompt(
+    show: Callable[[], None],
+    withdrawable: bool,
+    say: Callable[[str], None] | None = None,
+) -> str:
+    return _console_turn.prompt(show, withdrawable, say)
 
 
 @runtime_checkable
@@ -457,7 +524,9 @@ class SyncHumanInputProvider(HumanInputProvider):
 
         The prompt is shown only when no other crewAI console prompt is showing.
         Inside a run with ``max_execution_time`` it is withdrawn once the caller
-        stops waiting for that run.
+        stops waiting for that run. Withdrawn after it was shown, it prints a
+        notice that the next line typed is discarded, or that the line typed for
+        it is, and crewAI's next console prompt is shown only after that line.
 
         Args:
             crew: The crew instance for context.
@@ -504,8 +573,11 @@ class SyncHumanInputProvider(HumanInputProvider):
             )
             formatter.console.print(prompt_panel)
 
+        def say(message: str) -> None:
+            formatter.console.print(Text(f"\n{message}", style="yellow"))
+
         try:
-            response = _console_prompt(show, withdrawable=_in_region())
+            response = _console_prompt(show, withdrawable=_in_region(), say=say)
             if response.strip() != "":
                 formatter.console.print("\n[cyan]Processing your feedback...[/cyan]")
             return response

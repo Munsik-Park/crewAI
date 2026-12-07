@@ -97,7 +97,10 @@ class ToolCallHookContext:
 
         crewAI's console prompts are shown one at a time: while another one is
         showing (a task's human-input prompt or another hook's), this prompt
-        waits for its turn and is shown once that prompt has been answered.
+        waits for its turn and is shown once that prompt has been answered. If a
+        task's prompt was withdrawn with a notice while it was still reading, this
+        prompt is shown only after the next line typed at the console, which is
+        discarded.
 
         Args:
             prompt: Custom message to display to the user
