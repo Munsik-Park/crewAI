@@ -9,6 +9,7 @@ This module tests the async/non-blocking human feedback flow, including:
 - SQLite persistence with pending feedback
 - Dispatch of a routed review's own completion on resume
 - Listener progress saved with a pause and restored by Flow.from_pending()
+- Outputs of methods completed before a pause, read again after restore
 """
 
 from __future__ import annotations
@@ -19,9 +20,11 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 from collections import Counter
+from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
@@ -1842,23 +1845,34 @@ _WAIT_SECONDS = 10.0
 
 @dataclass
 class _Phase:
-    """What ran during one phase of a flow run: the kickoff, or one resume."""
+    """What ran during one phase of a flow run: the kickoff, or one resume.
+
+    ``seen`` holds, per method, the flow's ``method_outputs`` as each of its runs
+    found them on entry; ``method_outputs`` is the flow's list when the phase
+    ended, where a helper records it."""
 
     events: list[tuple[str, str]]
     args: dict[str, list[Any]]
+    seen: dict[str, list[list[Any]]] = field(default_factory=dict)
+    method_outputs: list[Any] = field(default_factory=list)
 
     @property
     def counts(self) -> Counter[str]:
         return Counter(name for kind, name in self.events if kind == "start")
 
+    def ends(self, name: str) -> int:
+        return sum(1 for kind, n in self.events if kind == "end" and n == name)
+
 
 class _Trace:
-    """Thread-safe record of method bodies that start and end, and their arguments."""
+    """Thread-safe record of method bodies that start and end, their arguments,
+    and the method outputs they find."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._events: list[tuple[str, str]] = []
         self._args: dict[str, list[Any]] = {}
+        self._seen: dict[str, list[list[Any]]] = {}
 
     def enter(self, name: str, *arg: Any) -> None:
         with self._lock:
@@ -1874,13 +1888,20 @@ class _Trace:
         self.enter(name, *arg)
         self.leave(name)
 
+    def saw(self, name: str, method_outputs: list[Any]) -> None:
+        with self._lock:
+            self._seen.setdefault(name, []).append(list(method_outputs))
+
     def take(self) -> _Phase:
         with self._lock:
             phase = _Phase(
-                list(self._events), {k: list(v) for k, v in self._args.items()}
+                list(self._events),
+                {k: list(v) for k, v in self._args.items()},
+                {k: list(v) for k, v in self._seen.items()},
             )
             self._events.clear()
             self._args.clear()
+            self._seen.clear()
         return phase
 
 
@@ -1907,22 +1928,32 @@ def _outcome_from_reply(feedback: str, outcomes: Any, llm: Any) -> str:
     return feedback
 
 
+def _wait_for_outputs(flow: Flow, *outputs: Any) -> None:
+    """Wait until the flow has recorded each output: the methods that return them
+    have completed, before the review that waits is answered or paused."""
+    deadline = time.monotonic() + _WAIT_SECONDS
+    while any(output not in flow.method_outputs for output in outputs):
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                f"outputs {outputs} were not recorded while the review was requested"
+            )
+        time.sleep(0.005)
+
+
 class _Gate:
-    """Lets ``other_start`` complete while the review is requested, before it is
-    answered or paused."""
+    """Lets ``other_start`` and what it triggers complete while the review is
+    requested, before it is answered or paused."""
 
     def __init__(self) -> None:
         self.requested = threading.Event()
-        self.other_start_done = threading.Event()
 
     def wait_for_request(self) -> None:
         if not self.requested.wait(_WAIT_SECONDS):
             raise AssertionError("the review was never requested")
 
-    def wait_for_other_start(self) -> None:
+    def wait_for_other_start(self, flow: Flow) -> None:
         self.requested.set()
-        if not self.other_start_done.wait(_WAIT_SECONDS):
-            raise AssertionError("other_start did not complete during the review")
+        _wait_for_outputs(flow, "release-out", "or-other-out")
 
 
 class _ScriptedProvider:
@@ -1936,10 +1967,25 @@ class _ScriptedProvider:
 
     def request_feedback(self, context: PendingFeedbackContext, flow: Flow) -> str:
         if self._gate is not None:
-            self._gate.wait_for_other_start()
+            self._gate.wait_for_other_start(flow)
         queue = self._replies.get(context.method_name)
         if queue:
             return queue.pop(0)
+        raise HumanFeedbackPending(context=context)
+
+
+class _WaitingProvider:
+    """Once ``ready(flow)`` returns, answers a review with ``reply``, or pauses the
+    flow when there is none."""
+
+    def __init__(self, ready: Callable[[Flow], None], reply: str | None = None) -> None:
+        self._ready = ready
+        self._reply = reply
+
+    def request_feedback(self, context: PendingFeedbackContext, flow: Flow) -> str:
+        self._ready(flow)
+        if self._reply is not None:
+            return self._reply
         raise HumanFeedbackPending(context=context)
 
 
@@ -1977,7 +2023,7 @@ class _KeptContextPersistence(FlowPersistence):
         _KeptContextPersistence.saved.pop(flow_uuid, None)
 
 
-def _review(provider: _ScriptedProvider, *emit: str) -> Any:
+def _review(provider: _ScriptedProvider | _WaitingProvider, *emit: str) -> Any:
     return human_feedback(
         message="Review:", emit=list(emit), llm="gpt-4o-mini", provider=provider
     )
@@ -1994,6 +2040,11 @@ _DRAFT_SIDE = (
     "combine",
 )
 _OUTCOME_SIDE = ("publish", "and_m_outcome", "and_other_outcome")
+# Listeners and joins on the reviewed method's side that also record the method
+# outputs they find.
+_OUTPUT_READERS = ("audit", "audit_child", "triage", "after_triage", "combine")
+# What `seed`, in the listener shape, returns: a JSON map.
+_SEED_OUTPUT: dict[str, Any] = {"seed": [1, "two", None]}
 
 
 def _wide_review_flow(
@@ -2001,7 +2052,9 @@ def _wide_review_flow(
 ) -> type[Flow]:
     """A routed review `draft`, a `@start` or a `@listen(seed)`, whose completion
     triggers a listener chain, a router, `or_` and `and_` joins; `other_start`
-    completes while `draft` is being reviewed."""
+    and its listeners complete while `draft` is being reviewed. Joins below the
+    outcome label, and joins with a member that never completes, run or wait as
+    on any other run."""
     review = _review(provider, "approved", "rejected")
 
     class WideReviewFlow(Flow):
@@ -2016,9 +2069,9 @@ def _wide_review_flow(
         else:
 
             @start()
-            def seed(self) -> str:
+            def seed(self) -> dict[str, Any]:
                 trace.run("seed")
-                return "seed-out"
+                return dict(_SEED_OUTPUT)
 
             @listen(seed)
             @review
@@ -2034,27 +2087,31 @@ def _wide_review_flow(
             return "other-out"
 
         @listen(other_start)
-        def release(self) -> None:
+        def release(self) -> str:
             trace.run("release")
-            gate.other_start_done.set()
+            return "release-out"
 
         @listen(draft)
         def audit(self, result: Any) -> str:
+            trace.saw("audit", self.method_outputs)
             trace.run("audit", result)
             return "audit-out"
 
         @listen(audit)
         def audit_child(self) -> str:
+            trace.saw("audit_child", self.method_outputs)
             trace.run("audit_child")
             return "audit-child-out"
 
         @router(draft)
         def triage(self, result: Any) -> str:
+            trace.saw("triage", self.method_outputs)
             trace.run("triage", result)
             return "triaged"
 
         @listen("triaged")
         def after_triage(self) -> str:
+            trace.saw("after_triage", self.method_outputs)
             trace.run("after_triage")
             return "after-triage-out"
 
@@ -2070,6 +2127,7 @@ def _wide_review_flow(
 
         @listen(and_(draft, other_start))
         def combine(self) -> str:
+            trace.saw("combine", self.method_outputs)
             trace.run("combine")
             return "combine-out"
 
@@ -2088,6 +2146,31 @@ def _wide_review_flow(
             trace.run("publish", result)
             return "publish-out"
 
+        @listen(publish)
+        def post(self) -> str:
+            trace.run("post")
+            return "post-out"
+
+        @listen(and_("approved", publish))
+        def j_lbl_down(self) -> str:
+            trace.run("j_lbl_down")
+            return "j-lbl-down-out"
+
+        @listen(and_(publish, post))
+        def j_down(self) -> str:
+            trace.run("j_down")
+            return "j-down-out"
+
+        @listen(and_(draft, "rejected"))
+        def j_no_m(self) -> str:
+            trace.run("j_no_m")
+            return "j-no-m-out"
+
+        @listen(and_("approved", "never"))
+        def j_no_lbl(self) -> str:
+            trace.run("j_no_lbl")
+            return "j-no-lbl-out"
+
     return WideReviewFlow
 
 
@@ -2101,12 +2184,16 @@ def _wide_review_inline(shape: str) -> _Phase:
 
 
 def _wide_review_restored(shape: str, mode: str, db_path: str) -> tuple[_Phase, _Phase]:
+    """Pause at `draft`, restore from SQLite and resume; the kickoff phase also
+    holds the kickoff instance's method outputs when it returned the pause."""
     trace, gate = _Trace(), _Gate()
     flow_cls = _wide_review_flow(shape, _ScriptedProvider(gate=gate), gate, trace)
     persistence = SQLiteFlowPersistence(db_path)
-    pending = flow_cls(persistence=persistence).kickoff()
+    kickoff_flow = flow_cls(persistence=persistence)
+    pending = kickoff_flow.kickoff()
     assert isinstance(pending, HumanFeedbackPending)
     kickoff = trace.take()
+    kickoff.method_outputs = kickoff_flow.method_outputs
 
     flow = flow_cls.from_pending(pending.context.flow_id, persistence)
     with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
@@ -2136,6 +2223,15 @@ class TestRoutedReviewResumeDispatch:
             kickoff,
             resumed,
         )
+
+    def test_outcome_listeners_still_run_on_resume(
+        self, shape: str, mode: str, tmp_path: Any
+    ) -> None:
+        """The outcome label's listeners run on resume, as without pausing."""
+        inline = _wide_review_inline(shape)
+        kickoff, resumed = _wide_review_restored(shape, mode, str(tmp_path / "f.db"))
+
+        assert kickoff.counts["publish"] == 0
         assert resumed.counts["publish"] == inline.counts["publish"] == 1
 
     def test_joins_count_members_completed_before_the_pause(
@@ -2149,6 +2245,29 @@ class TestRoutedReviewResumeDispatch:
         _assert_same_counts(
             ("combine", "and_m_outcome", "and_other_outcome"), inline, kickoff, resumed
         )
+
+    def test_joins_below_the_outcome_label_run_as_without_pausing(
+        self, shape: str, mode: str, tmp_path: Any
+    ) -> None:
+        """Joins on the outcome label and its listeners run once, as without
+        pausing."""
+        inline = _wide_review_inline(shape)
+        kickoff, resumed = _wide_review_restored(shape, mode, str(tmp_path / "f.db"))
+
+        assert inline.counts["j_lbl_down"] == inline.counts["j_down"] == 1
+        _assert_same_counts(("j_lbl_down", "j_down"), inline, kickoff, resumed)
+
+    def test_joins_with_a_member_that_never_completes_do_not_run(
+        self, shape: str, mode: str, tmp_path: Any
+    ) -> None:
+        """A join waiting on an outcome that was not chosen, or on an event that
+        never occurs, does not run, with or without pausing."""
+        inline = _wide_review_inline(shape)
+        kickoff, resumed = _wide_review_restored(shape, mode, str(tmp_path / "f.db"))
+
+        for name in ("j_no_m", "j_no_lbl"):
+            ran = (inline.counts[name], kickoff.counts[name], resumed.counts[name])
+            assert ran == (0, 0, 0), name
 
     def test_or_listener_fired_before_the_pause_does_not_fire_again(
         self, shape: str, mode: str, tmp_path: Any
@@ -2173,17 +2292,49 @@ class TestRoutedReviewResumeDispatch:
     def test_listeners_receive_what_they_receive_without_pausing(
         self, shape: str, mode: str, tmp_path: Any
     ) -> None:
-        """The method's listeners get the label, the outcome's the feedback result."""
+        """The method's listeners and routers get the outcome label, as without
+        pausing."""
         inline = _wide_review_inline(shape)
         _, resumed = _wide_review_restored(shape, mode, str(tmp_path / "f.db"))
 
         for name in ("audit", "triage", "or_m_never"):
             assert inline.args[name] == ["approved"]
             assert resumed.args.get(name) == inline.args[name], name
+
+    def test_outcome_listeners_receive_the_feedback_result(
+        self, shape: str, mode: str, tmp_path: Any
+    ) -> None:
+        """The outcome label's listeners get the feedback result, with or without
+        pausing."""
+        inline = _wide_review_inline(shape)
+        _, resumed = _wide_review_restored(shape, mode, str(tmp_path / "f.db"))
+
         for phase in (inline, resumed):
             (published,) = phase.args["publish"]
             assert isinstance(published, HumanFeedbackResult)
             assert published.outcome == "approved"
+
+    def test_listeners_read_outputs_of_methods_completed_before_the_pause(
+        self, shape: str, mode: str, tmp_path: Any
+    ) -> None:
+        """The method's listeners, routers and joins read the outputs of methods
+        that completed before the pause, as without pausing."""
+        inline = _wide_review_inline(shape)
+        kickoff, resumed = _wide_review_restored(shape, mode, str(tmp_path / "f.db"))
+
+        earlier = kickoff.method_outputs
+        assert "release-out" in earlier and "other-out" in earlier, earlier
+        assert shape == "start" or _SEED_OUTPUT in earlier, earlier
+        for name in _OUTPUT_READERS:
+            assert inline.seen.get(name), f"{name} did not run without pausing"
+            assert resumed.seen.get(name), f"{name} did not run on resume"
+            for output in earlier:
+                assert all(output in seen for seen in inline.seen[name])
+                for seen in resumed.seen[name]:
+                    assert output in seen, (
+                        f"{name} did not find the output {output!r} of a method "
+                        f"completed before the pause: {seen}"
+                    )
 
     def test_reviewed_method_chain_finishes_before_outcome_listeners_start(
         self, shape: str, mode: str, tmp_path: Any
@@ -2249,6 +2400,95 @@ def test_pending_context_with_progress_round_trips_through_a_pydantic_model() ->
 
     assert restored.context == context
     assert TypeAdapter(PendingFeedbackContext).validate_python(context) == context
+
+
+class _Point(BaseModel):
+    x: int = 1
+
+
+class _Opaque:
+    """A method output that is neither a JSON value nor a pydantic model."""
+
+
+def _object_outputs_flow(provider: _ScriptedProvider) -> type[Flow]:
+    """Methods returning a pydantic model and a plain object complete before the
+    routed review `review` pauses."""
+
+    class ObjectOutputsFlow(Flow):
+        @start()
+        def make_model(self) -> _Point:
+            return _Point()
+
+        @listen(make_model)
+        def make_thing(self) -> _Opaque:
+            return _Opaque()
+
+        @listen(make_thing)
+        @_review(provider, "approved", "rejected")
+        def review(self) -> str:
+            return "review-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            return "published"
+
+    return ObjectOutputsFlow
+
+
+def test_pending_context_earlier_outputs_survive_a_plain_json_roundtrip() -> None:
+    """The outputs saved with the pause, objects among them, and how the review
+    was reached survive to_dict, plain JSON and from_dict."""
+    flow_cls = _object_outputs_flow(_ScriptedProvider())
+    pending = flow_cls(persistence=_KeptContextPersistence()).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    _, saved = _KeptContextPersistence.saved[pending.context.flow_id]
+
+    assert saved.earlier_outputs is not None
+    methods = [entry["method"] for entry in saved.earlier_outputs]
+    assert methods == ["make_model", "make_thing"], saved.earlier_outputs
+    assert saved.reached_as_start is not None
+    restored = PendingFeedbackContext.from_dict(json.loads(json.dumps(saved.to_dict())))
+    assert restored.earlier_outputs == saved.earlier_outputs
+    assert restored.reached_as_start == saved.reached_as_start
+
+
+def test_pending_context_saved_without_earlier_outputs_reads_none() -> None:
+    """A record saved before earlier outputs and how the review was reached were
+    stored reads None for both."""
+    data = PendingFeedbackContext(
+        flow_id="flow-1",
+        flow_class="myapp.flows.ReviewFlow",
+        method_name="draft",
+        method_output="draft-out",
+        message="Review:",
+        emit=["approved", "rejected"],
+    ).to_dict()
+    data.pop("earlier_outputs", None)
+    data.pop("reached_as_start", None)
+
+    context = PendingFeedbackContext.from_dict(data)
+
+    assert context.earlier_outputs is None
+    assert context.reached_as_start is None
+
+
+def test_earlier_outputs_that_are_not_json_values_still_pause_and_resume(
+    tmp_path: Any,
+) -> None:
+    """Methods that return objects before a routed review do not stop its pause
+    from being saved, read back and resumed."""
+    flow_cls = _object_outputs_flow(_ScriptedProvider())
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = flow_cls(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    json.dumps(pending.context.to_dict())
+    loaded = persistence.load_pending_feedback(pending.context.flow_id)
+    assert loaded is not None
+    json.dumps(loaded[1].to_dict())
+
+    flow = flow_cls.from_pending(pending.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        assert flow.resume("approved") == "published"
 
 
 def _chained_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
@@ -2369,6 +2609,87 @@ def test_joins_span_a_pause_saved_during_resume(tmp_path: Any) -> None:
     phases = _chained_review_paused("restored", str(tmp_path / "f.db"))
 
     _assert_same_counts(("join_prep_ok", "and_r2_ok"), inline, *phases)
+
+
+def _second_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
+    """`seed`, then review `r1`; its outcome "ok" leads through `middle` to a
+    second review `r2`, whose listener `audit2` records the method outputs."""
+
+    class SecondReviewFlow(Flow):
+        @start()
+        def seed(self) -> str:
+            trace.run("seed")
+            return "seed-out"
+
+        @listen(seed)
+        @_review(provider, "ok", "hold")
+        def r1(self) -> str:
+            trace.run("r1")
+            return "r1-out"
+
+        @listen("ok")
+        def middle(self) -> str:
+            trace.run("middle")
+            return "middle-out"
+
+        @listen(middle)
+        @_review(provider, "ship", "hold")
+        def r2(self) -> str:
+            trace.run("r2")
+            return "r2-out"
+
+        @listen(r2)
+        def audit2(self, result: Any) -> str:
+            trace.saw("audit2", self.method_outputs)
+            trace.run("audit2", result)
+            return "audit2-out"
+
+        @listen("ship")
+        def do_ship(self) -> str:
+            trace.run("do_ship")
+            return "shipped"
+
+    return SecondReviewFlow
+
+
+@pytest.mark.parametrize("how", ["same_instance", "restored"])
+def test_later_resume_reads_outputs_from_before_the_restore(
+    how: str, tmp_path: Any
+) -> None:
+    """Restored at `r1`, resumed until `r2` pauses, then resumed again on the same
+    instance or after a second restore: `r2`'s listener reads the outputs of the
+    methods completed before, as without pausing."""
+    trace = _Trace()
+    inline = _kickoff_answered(
+        _second_review_flow(_ScriptedProvider({"r1": ["ok"], "r2": ["ship"]}), trace),
+        trace,
+    )
+    flow_cls = _second_review_flow(_ScriptedProvider(), trace)
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    first = flow_cls(persistence=persistence).kickoff()
+    assert isinstance(first, HumanFeedbackPending)
+    assert first.context.method_name == "r1"
+
+    flow = flow_cls.from_pending(first.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        second = flow.resume("ok")
+    assert isinstance(second, HumanFeedbackPending)
+    assert second.context.method_name == "r2"
+    trace.take()
+
+    if how == "restored":
+        flow = flow_cls.from_pending(second.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("ship")
+    resumed = trace.take()
+
+    earlier = ("seed-out", "r1-out", "middle-out")
+    (inline_seen,) = inline.seen["audit2"]
+    assert all(output in inline_seen for output in earlier), inline_seen
+    assert resumed.seen.get("audit2"), "audit2 did not run on resume"
+    for seen in resumed.seen["audit2"]:
+        missing = [output for output in earlier if output not in seen]
+        assert not missing, f"audit2 did not find the outputs {missing}: {seen}"
 
 
 def _restore_each_pause(
@@ -2551,10 +2872,12 @@ def _pause_in_chain_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flo
     return PauseInChainFlow
 
 
-def test_pause_in_reviewed_method_chain_is_saved_and_outcome_waits(
+def test_pause_in_reviewed_method_chain_is_saved_and_outcome_listeners_do_not_run(
     tmp_path: Any,
 ) -> None:
-    """A review in the method's chain pauses, is saved, and holds the outcome."""
+    """A review in the method's chain pauses and is saved; the outcome label's
+    listeners do not run in that resume, or after it, as when the method's review
+    is answered without pausing."""
     trace = _Trace()
     reference_cls = _pause_in_chain_flow(
         _ScriptedProvider({"draft": ["approved"]}), trace
@@ -2882,7 +3205,8 @@ def test_paused_event_handler_cannot_change_the_saved_progress(
 
 
 def test_router_text_is_not_stored_in_the_pending_record(tmp_path: Any) -> None:
-    """A listener keeps only names its own condition names: no router text."""
+    """The execution progress stored with the pause keeps only names a listener's
+    own condition names: no router text."""
     text = "free text a router returned 4242"
 
     class RouterTextFlow(Flow):
@@ -2914,8 +3238,9 @@ def test_router_text_is_not_stored_in_the_pending_record(tmp_path: Any) -> None:
         (context_json,) = connection.execute(
             "SELECT context_json FROM pending_feedback"
         ).fetchone()
+    progress = json.loads(context_json).get("execution_progress")
 
-    assert text not in context_json
+    assert text not in json.dumps(progress)
 
 
 def _unrouted_review_flow(
@@ -3000,3 +3325,171 @@ class TestUnroutedReviewRestore:
 
         assert kickoff.counts["or_am"] == 1
         _assert_same_counts(("or_am",), inline, kickoff, resumed)
+
+
+def _interrupted_or_flow(
+    provider: _WaitingProvider,
+    trace: _Trace,
+    started: dict[str, threading.Event],
+    hold: float,
+) -> type[Flow]:
+    """`review` and `side` are starts. The async `or_` listeners `save_report`, on
+    `side` and the outcome label, and `notify`, on `side` and `review`, fire on
+    `side` and are still running, for `hold` seconds, when the review is answered
+    or paused."""
+
+    class InterruptedOrFlow(Flow):
+        @start()
+        @_review(provider, "approved", "rejected")
+        def review(self) -> str:
+            trace.run("review")
+            return "review-out"
+
+        @start()
+        def side(self) -> str:
+            trace.run("side")
+            return "side-out"
+
+        @listen(or_(side, "approved"))
+        async def save_report(self, result: Any) -> str:
+            trace.enter("save_report", result)
+            if result == "side-out":
+                started["save_report"].set()
+                await asyncio.sleep(hold)
+            trace.leave("save_report")
+            return "report-saved"
+
+        @listen(or_(review, side))
+        async def notify(self, result: Any) -> str:
+            trace.enter("notify", result)
+            if result == "side-out":
+                started["notify"].set()
+                await asyncio.sleep(hold)
+            trace.leave("notify")
+            return "notified"
+
+    return InterruptedOrFlow
+
+
+def _when_started(started: dict[str, threading.Event]) -> Callable[[Flow], None]:
+    def ready(flow: Flow) -> None:
+        for name, event in started.items():
+            if not event.wait(_WAIT_SECONDS):
+                raise AssertionError(f"{name} did not start during the review")
+
+    return ready
+
+
+def _interrupted_or_runs(db_path: str) -> tuple[_Phase, _Phase, _Phase]:
+    """The flow answered without pausing; then paused while both listeners run
+    (the synchronous kickoff cancels them when it returns), restored and
+    resumed."""
+    trace = _Trace()
+    started = {"save_report": threading.Event(), "notify": threading.Event()}
+    provider = _WaitingProvider(_when_started(started), "approved")
+    inline = _kickoff_answered(
+        _interrupted_or_flow(provider, trace, started, hold=0.05), trace
+    )
+
+    started = {"save_report": threading.Event(), "notify": threading.Event()}
+    provider = _WaitingProvider(_when_started(started))
+    flow_cls = _interrupted_or_flow(provider, trace, started, hold=_WAIT_SECONDS)
+    persistence = SQLiteFlowPersistence(db_path)
+    pending = flow_cls(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    kickoff = trace.take()
+
+    flow = flow_cls.from_pending(pending.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("approved")
+    return inline, kickoff, trace.take()
+
+
+class TestOrListenerInterruptedByThePause:
+    """`or_` listeners still running when the flow pauses, and so cancelled by a
+    synchronous kickoff, after the flow is restored with `from_pending`."""
+
+    def test_listener_on_the_outcome_label_completes_once(self, tmp_path: Any) -> None:
+        """An or_ listener on the outcome label interrupted by the pause runs on
+        resume, so it completes once, as without pausing."""
+        inline, kickoff, resumed = _interrupted_or_runs(str(tmp_path / "f.db"))
+
+        assert inline.ends("save_report") == 1
+        assert kickoff.counts["save_report"] == 1
+        assert kickoff.ends("save_report") == 0
+        assert resumed.ends("save_report") == 1
+
+    def test_listener_on_the_reviewed_method_does_not_start_again(
+        self, tmp_path: Any
+    ) -> None:
+        """An or_ listener on the reviewed method interrupted by the pause had
+        fired, so the method's completion on resume does not start it again, as
+        without pausing."""
+        inline, kickoff, resumed = _interrupted_or_runs(str(tmp_path / "f.db"))
+
+        assert inline.counts["notify"] == 1
+        assert kickoff.counts["notify"] == 1
+        assert kickoff.ends("notify") == 0
+        assert resumed.counts["notify"] == 0
+
+
+def _start_review_outcome_or_flow(
+    provider: _WaitingProvider, trace: _Trace
+) -> type[Flow]:
+    """The routed review `draft` is a `@start`; `note`, an `or_` listener on the
+    start `pre` and on the outcome label, completes on `pre` before the review is
+    answered or paused."""
+
+    class StartReviewOutcomeOrFlow(Flow):
+        @start()
+        def pre(self) -> str:
+            trace.run("pre")
+            return "pre-out"
+
+        @start()
+        @_review(provider, "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen(or_(pre, "approved"))
+        def note(self) -> str:
+            trace.run("note")
+            return "note-out"
+
+    return StartReviewOutcomeOrFlow
+
+
+def _after_note(flow: Flow) -> None:
+    _wait_for_outputs(flow, "note-out")
+
+
+@pytest.mark.parametrize("mode", ["resume", "resume_async"])
+def test_outcome_or_listener_of_a_reviewed_start_method_runs_as_without_pausing(
+    mode: str, tmp_path: Any
+) -> None:
+    """An or_ listener on the outcome of a reviewed @start method that fired
+    before the pause is not fired again by the outcome after from_pending: the
+    outcome of a review reached as a start method re-arms no listener, with or
+    without pausing."""
+    trace = _Trace()
+    inline = _kickoff_answered(
+        _start_review_outcome_or_flow(_WaitingProvider(_after_note, "approved"), trace),
+        trace,
+    )
+    flow_cls = _start_review_outcome_or_flow(_WaitingProvider(_after_note), trace)
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = flow_cls(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    kickoff = trace.take()
+
+    flow = flow_cls.from_pending(pending.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        if mode == "resume":
+            flow.resume("approved")
+        else:
+            asyncio.run(flow.resume_async("approved"))
+    resumed = trace.take()
+
+    assert inline.counts["note"] == kickoff.counts["note"] == 1
+    _assert_same_counts(("note",), inline, kickoff, resumed)

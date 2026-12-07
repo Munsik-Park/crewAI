@@ -20,12 +20,21 @@ from crewai.events.types.flow_events import (
     MethodExecutionFinishedEvent,
     MethodExecutionStartedEvent,
 )
-from crewai.flow import Flow, and_, human_feedback, listen, or_, router, start
+from crewai.flow import (
+    Flow,
+    HumanFeedbackResult,
+    and_,
+    human_feedback,
+    listen,
+    or_,
+    router,
+    start,
+)
 from crewai.flow.async_feedback import HumanFeedbackPending, PendingFeedbackContext
 from crewai.flow.flow import FlowState
 from crewai.flow.flow_config import flow_config
 from crewai.flow.flow_definition import FlowConfigDefinition, FlowDefinition
-from crewai.flow.persistence import persist
+from crewai.flow.persistence import SQLiteFlowPersistence, persist
 from crewai.flow.persistence.base import FlowPersistence
 from crewai.flow.runtime._actions import FlowScriptExecutionDisabledError
 from crewai.project.crew_definition import AgentDefinition
@@ -4267,10 +4276,13 @@ def test_start_step_listening_to_its_own_outcome_reruns_after_resume():
 
 class _ResumeDispatchRun:
     """What the steps of RESUME_DISPATCH_YAML record, and the gate that lets
-    `other_start` complete while `draft` is reviewed."""
+    `other_start` complete while `draft` is reviewed. `audit_read` holds, per
+    phase of the last `_resume_dispatch_runs()`, what `audit` read of
+    `outputs.other_start`."""
 
     def __init__(self) -> None:
         self.reset(reply=None)
+        self.audit_read: dict[str, list[Any]] = {}
 
     def reset(self, reply: str | None) -> None:
         self.reply = reply
@@ -4278,16 +4290,24 @@ class _ResumeDispatchRun:
         self.other_start_done = threading.Event()
         self._lock = threading.Lock()
         self._ran: list[str] = []
+        self._read: list[Any] = []
 
-    def record(self, name: str) -> None:
+    def record(self, name: str, *read: Any) -> None:
         with self._lock:
             self._ran.append(name)
+            self._read.extend(read)
 
     def take(self) -> Counter[str]:
         with self._lock:
             ran = Counter(self._ran)
             self._ran.clear()
         return ran
+
+    def take_read(self) -> list[Any]:
+        with self._lock:
+            read = list(self._read)
+            self._read.clear()
+        return read
 
 
 _RESUME_DISPATCH = _ResumeDispatchRun()
@@ -4310,8 +4330,8 @@ def _resume_dispatch_release(flow):
     _RESUME_DISPATCH.other_start_done.set()
 
 
-def _resume_dispatch_audit(flow, result):
-    _RESUME_DISPATCH.record("audit")
+def _resume_dispatch_audit(flow, other_start_output):
+    _RESUME_DISPATCH.record("audit", other_start_output)
     return "audit-out"
 
 
@@ -4371,6 +4391,8 @@ methods:
   audit:
     do:
       ref: {__name__}:_resume_dispatch_audit
+      with:
+        other_start_output: "${{has(outputs.other_start) ? outputs.other_start : 'missing'}}"
     listen: draft
   combine:
     do:
@@ -4398,11 +4420,13 @@ def _resume_dispatch_runs() -> tuple[Counter[str], Counter[str], Counter[str]]:
     with patch.object(answered_flow, "_collapse_to_outcome", return_value="approved"):
         answered_flow.kickoff()
     answered = _RESUME_DISPATCH.take()
+    answered_read = _RESUME_DISPATCH.take_read()
 
     _RESUME_DISPATCH.reset(reply=None)
     pending = Flow.from_declaration(contents=definition).kickoff()
     assert isinstance(pending, HumanFeedbackPending)
     kickoff = _RESUME_DISPATCH.take()
+    kickoff_read = _RESUME_DISPATCH.take_read()
 
     resumed_flow = Flow.from_pending(
         pending.context.flow_id,
@@ -4411,6 +4435,11 @@ def _resume_dispatch_runs() -> tuple[Counter[str], Counter[str], Counter[str]]:
     )
     with patch.object(resumed_flow, "_collapse_to_outcome", return_value="approved"):
         resumed_flow.resume("approved")
+    _RESUME_DISPATCH.audit_read = {
+        "answered": answered_read,
+        "kickoff": kickoff_read,
+        "resumed": _RESUME_DISPATCH.take_read(),
+    }
     return answered, kickoff, _RESUME_DISPATCH.take()
 
 
@@ -4419,7 +4448,21 @@ def test_definition_built_resume_runs_the_reviewed_step_listener():
 
     assert answered["audit"] == 1
     assert kickoff["audit"] + resumed["audit"] == answered["audit"]
+
+
+def test_definition_built_resume_still_runs_the_outcome_listener():
+    answered, kickoff, resumed = _resume_dispatch_runs()
+
+    assert kickoff["publish"] == 0
     assert resumed["publish"] == answered["publish"] == 1
+
+
+def test_definition_built_resume_listener_reads_an_output_completed_before_the_pause():
+    _resume_dispatch_runs()
+    read = _RESUME_DISPATCH.audit_read
+
+    assert read["answered"] == ["other-out"]
+    assert read["kickoff"] + read["resumed"] == read["answered"]
 
 
 def test_definition_built_resume_runs_a_join_whose_member_completed_before_the_pause():
@@ -4435,6 +4478,112 @@ def test_definition_built_resume_does_not_fire_an_or_listener_again():
 
     assert kickoff["or_m_other"] == 1
     assert kickoff["or_m_other"] + resumed["or_m_other"] == answered["or_m_other"]
+
+
+class _DualRoleRun:
+    """What `send` in DUAL_ROLE_REVIEW_YAML records, and the reply its review
+    gets (none: the flow pauses)."""
+
+    def __init__(self) -> None:
+        self.reset(reply=None)
+
+    def reset(self, reply: str | None) -> None:
+        self.reply = reply
+        self.sent: list[Any] = []
+        self.send_ran = threading.Event()
+
+
+_DUAL_ROLE = _DualRoleRun()
+
+
+def _dual_role_seed(flow):
+    return "seed"
+
+
+def _dual_role_setup(flow):
+    if not _DUAL_ROLE.send_ran.wait(10):
+        raise AssertionError("send did not run for seed")
+    return "setup-out"
+
+
+def _dual_role_review(flow):
+    return "review-out"
+
+
+def _dual_role_send(flow, result):
+    _DUAL_ROLE.sent.append(
+        result.outcome if isinstance(result, HumanFeedbackResult) else result
+    )
+    _DUAL_ROLE.send_ran.set()
+
+
+class DualRoleReviewProvider:
+    """Answers the review with the reply set for the run, or pauses the flow."""
+
+    def request_feedback(self, context, flow):
+        if _DUAL_ROLE.reply is not None:
+            return _DUAL_ROLE.reply
+        raise HumanFeedbackPending(context=context)
+
+
+# `review` has a start condition that never fires and is reached as a listener of
+# `setup`; `send` fires on `seed` before `review` is requested.
+DUAL_ROLE_REVIEW_YAML = f"""
+schema: crewai.flow/v1
+name: DualRoleReviewFlow
+methods:
+  seed:
+    do:
+      ref: {__name__}:_dual_role_seed
+    start: true
+  setup:
+    do:
+      ref: {__name__}:_dual_role_setup
+    listen: seed
+  review:
+    do:
+      ref: {__name__}:_dual_role_review
+    start: never
+    listen: setup
+    human_feedback:
+      message: "Review:"
+      emit: [approved, rejected]
+      llm: gpt-4o-mini
+      provider: {__name__}:DualRoleReviewProvider
+  send:
+    do:
+      ref: {__name__}:_dual_role_send
+    listen:
+      or: [seed, approved]
+"""
+
+
+def test_definition_built_outcome_or_listener_runs_as_without_pausing(tmp_path):
+    """The outcome of a review reached as a listener fires again an or_ listener
+    that fired before the pause, after from_pending as without pausing, though
+    the review also has a start condition."""
+    definition = FlowDefinition.from_declaration(contents=DUAL_ROLE_REVIEW_YAML)
+
+    _DUAL_ROLE.reset(reply="approved")
+    answered_flow = Flow.from_declaration(contents=definition)
+    with patch.object(answered_flow, "_collapse_to_outcome", return_value="approved"):
+        answered_flow.kickoff()
+    answered = list(_DUAL_ROLE.sent)
+
+    _DUAL_ROLE.reset(reply=None)
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = Flow.from_declaration(
+        contents=definition, persistence=persistence
+    ).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    resumed_flow = Flow.from_pending(
+        pending.context.flow_id, persistence, definition=definition
+    )
+    with patch.object(resumed_flow, "_collapse_to_outcome", return_value="approved"):
+        resumed_flow.resume("approved")
+
+    assert answered == ["seed", "approved"]
+    assert _DUAL_ROLE.sent == answered
 
 
 @pytest.mark.parametrize("router", [False, True])
