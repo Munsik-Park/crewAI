@@ -876,3 +876,4 @@ Toda a configuração é passada como argumentos nomeados para `Memory(...)`. Ca
 | `complex_query_threshold` | `0.7` | Para consultas complexas, explorar mais profundamente abaixo desta confiança. |
 | `exploration_budget` | `1` | Número de rodadas de exploração por LLM durante recall profundo. |
 | `query_analysis_threshold` | `200` | Consultas menores que isso (em caracteres) pulam análise LLM durante recall profundo. |
+| `recall_oversample_factor` | `2` | Multiplicador de busca excedente no recall. Com `depth="deep"`, cada busca no armazenamento (a inicial e cada uma após uma rodada de exploração) pede `limit` × este valor candidatos antes que a pontuação reduza os resultados a `limit`. Um `MemorySlice` pede a cada escopo `limit` × este valor, então suas buscas no armazenamento pedem `limit` × este valor com `depth="shallow"` e `limit` × este valor² com `depth="deep"`. O recall com `depth="shallow"` em um `Memory` ou em um escopo pede `limit`. Mínimo `1`. |
