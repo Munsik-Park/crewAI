@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
 # pydantic accepts typing.TypedDict only from Python 3.12 on.
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 
 if TYPE_CHECKING:
@@ -31,6 +31,33 @@ class ExecutionProgress(TypedDict):
     pending_events: dict[str, list[str]]
     fired_or_listeners: list[str]
     completed_methods: list[str]
+
+
+class EarlierMethodOutput(TypedDict):
+    """One completed method's output, in JSON-native form."""
+
+    method: str
+    output: Any
+    human_feedback: NotRequired[Any]
+
+
+def _copy_earlier_outputs(value: Any) -> list[EarlierMethodOutput] | None:
+    """Return a copy of ``value`` if it is a list of output records, else ``None``."""
+    if not isinstance(value, list):
+        return None
+    records: list[EarlierMethodOutput] = []
+    for entry in value:
+        if not (
+            isinstance(entry, dict)
+            and isinstance(entry.get("method"), str)
+            and "output" in entry
+        ):
+            return None
+        record = EarlierMethodOutput(method=entry["method"], output=entry["output"])
+        if "human_feedback" in entry:
+            record["human_feedback"] = entry["human_feedback"]
+        records.append(record)
+    return records
 
 
 def _is_str_list(value: Any) -> TypeGuard[list[str]]:
@@ -95,9 +122,16 @@ class PendingFeedbackContext:
             the flow paused; ``Flow.from_pending`` restores it so joins and
             fire-once listeners continue on resume. It holds only method and
             trigger names that the flow's definition declares, never state
-            values, outputs or feedback. ``None`` only for pending rows
-            persisted before this field existed; resume then starts with no
-            such progress. New pauses always store a value.
+            values, outputs or feedback. ``None`` on the context a provider
+            receives (it is set when the pause is saved), for rows persisted
+            before this field existed, and for a stored value not of this
+            shape; resume then starts with no such progress.
+        earlier_outputs: Outputs of the methods that completed before the
+            flow paused, in completion order, each converted to a JSON-native
+            value (objects that are not become dicts or strings).
+            ``Flow.from_pending`` restores them so listeners read
+            ``outputs.<method>`` and ``method_outputs`` as without pausing.
+            ``None`` in the same cases as ``execution_progress``.
 
     Example:
         ```python
@@ -126,6 +160,7 @@ class PendingFeedbackContext:
     execution_uuid: str | None = None
     trace_context: tuple[int, int] | None = None
     execution_progress: ExecutionProgress | None = None
+    earlier_outputs: list[EarlierMethodOutput] | None = None
 
     @staticmethod
     def _make_json_safe(value: Any) -> Any:
@@ -173,6 +208,7 @@ class PendingFeedbackContext:
             "execution_uuid": self.execution_uuid,
             "trace_context": list(self.trace_context) if self.trace_context else None,
             "execution_progress": _copy_execution_progress(self.execution_progress),
+            "earlier_outputs": _copy_earlier_outputs(self.earlier_outputs),
         }
 
     @classmethod
@@ -215,6 +251,7 @@ class PendingFeedbackContext:
             if trace_context
             else None,
             execution_progress=_copy_execution_progress(data.get("execution_progress")),
+            earlier_outputs=_copy_earlier_outputs(data.get("earlier_outputs")),
         )
 
 

@@ -85,6 +85,7 @@ from crewai.execution import (
     get_execution_uuid,
 )
 from crewai.flow.async_feedback.types import (
+    EarlierMethodOutput,
     ExecutionProgress,
     HumanFeedbackPending,
     HumanFeedbackProvider,
@@ -138,6 +139,7 @@ from crewai.state.checkpoint_config import (
 )
 from crewai.telemetry.tracing.context import get_trace_session
 from crewai.utilities.declarative_refs import InvalidRefError, resolve_ref
+from crewai.utilities.serialization import to_serializable
 
 
 if TYPE_CHECKING:
@@ -1114,6 +1116,26 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
             completed_methods=sorted(map(str, self._completed_methods)),
         )
 
+    def _earlier_outputs_snapshot(self) -> list[EarlierMethodOutput]:
+        """Copy the completed methods' outputs in the JSON-native form that
+        expressions read them in."""
+        records: list[EarlierMethodOutput] = []
+        for entry in self._method_outputs:
+            if not (
+                isinstance(entry, dict) and "method" in entry and "output" in entry
+            ):
+                continue
+            record = EarlierMethodOutput(
+                method=str(entry["method"]),
+                output=to_serializable(entry["output"], max_depth=0),
+            )
+            if "human_feedback" in entry:
+                record["human_feedback"] = to_serializable(
+                    entry["human_feedback"], max_depth=0
+                )
+            records.append(record)
+        return records
+
     def _clear_or_listeners(self) -> None:
         """Clear fired OR listeners for cyclic flows."""
         with self._or_listeners_lock:
@@ -1364,6 +1386,10 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
             instance._completed_methods = {
                 FlowMethodName(name) for name in progress["completed_methods"]
             }
+        if pending_context.earlier_outputs is not None:
+            instance._method_outputs = [
+                dict(entry) for entry in pending_context.earlier_outputs
+            ]
         # Seed the match id so the resume-phase listener filters its own
         # LLM events (which run with `current_flow_id == instance.flow_id`)
         # instead of dropping or absorbing unrelated ones. Must stay
@@ -1670,6 +1696,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 )
                 # Same cut as at kickoff: taken with the state, attached at the save.
                 execution_progress = self._execution_progress_snapshot()
+                earlier_outputs = self._earlier_outputs_snapshot()
                 future = crewai_event_bus.emit(
                     self,
                     FlowPausedEvent(
@@ -1687,6 +1714,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 if session := get_trace_session():
                     e.context.trace_context = session.context.otel_resume_context
                 e.context.execution_progress = execution_progress
+                e.context.earlier_outputs = earlier_outputs
                 self.persistence.save_pending_feedback(
                     flow_uuid=e.context.flow_id,
                     context=e.context,
@@ -2522,11 +2550,12 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                         if isinstance(self._state, dict)
                         else self._state.model_dump()
                     )
-                    # Taken together with the state so that the progress saved
-                    # counts only completions whose writes are in state_data;
-                    # attached to the context only at the save, so paused-event
-                    # handlers cannot change it.
+                    # Taken together with the state so that the progress and
+                    # outputs saved count only completions whose writes are in
+                    # state_data; attached to the context only at the save, so
+                    # paused-event handlers cannot change them.
                     execution_progress = self._execution_progress_snapshot()
+                    earlier_outputs = self._earlier_outputs_snapshot()
                     # Emit flow paused event
                     future = crewai_event_bus.emit(
                         self,
@@ -2557,6 +2586,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     if session := get_trace_session():
                         e.context.trace_context = session.context.otel_resume_context
                     e.context.execution_progress = execution_progress
+                    e.context.earlier_outputs = earlier_outputs
                     self.persistence.save_pending_feedback(
                         flow_uuid=e.context.flow_id,
                         context=e.context,
