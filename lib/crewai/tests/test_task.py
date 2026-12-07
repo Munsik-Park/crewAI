@@ -3,6 +3,7 @@
 import ast
 import json
 import os
+import threading
 import time
 from functools import partial
 from hashlib import md5
@@ -1729,10 +1730,12 @@ def test_task_with_max_execution_time_exceeded():
 
     """Test that execution raises TimeoutError when max_execution_time is exceeded."""
 
+    release = threading.Event()
+
     @tool("what amazing tool", result_as_answer=True)
     def my_tool() -> str:
         "My tool"
-        time.sleep(10)
+        release.wait(30)
         return "okay"
 
     researcher = Agent(
@@ -1753,8 +1756,18 @@ def test_task_with_max_execution_time_exceeded():
         agent=researcher,
     )
 
-    with pytest.raises(TimeoutError):
-        task.execute_sync(agent=researcher)
+    # The tool stays blocked until the test releases it; a watchdog releases it
+    # well before --timeout, so no tool outlives the test.
+    watchdog = threading.Timer(10, release.set)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        with pytest.raises(TimeoutError):
+            task.execute_sync(agent=researcher)
+        assert not release.is_set(), "TimeoutError came only after the tool was released"
+    finally:
+        watchdog.cancel()
+        release.set()
 
 
 @pytest.mark.vcr()
