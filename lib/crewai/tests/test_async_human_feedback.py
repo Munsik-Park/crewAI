@@ -27,7 +27,7 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.flow_events import FlowPausedEvent
@@ -2219,6 +2219,36 @@ def test_pending_context_progress_survives_a_plain_json_roundtrip() -> None:
     assert saved.execution_progress is not None
     restored = PendingFeedbackContext.from_dict(json.loads(json.dumps(saved.to_dict())))
     assert restored.execution_progress == saved.execution_progress
+
+
+def test_pending_context_with_progress_round_trips_through_a_pydantic_model() -> None:
+    """A pydantic model can hold a PendingFeedbackContext that carries execution
+    progress, on every supported Python: pydantic accepts a typing.TypedDict only
+    from Python 3.12 on."""
+
+    class PausedReview(BaseModel):
+        context: PendingFeedbackContext
+
+    context = PendingFeedbackContext(
+        flow_id="flow-1",
+        flow_class="myapp.flows.ReviewFlow",
+        method_name="draft",
+        method_output="draft-out",
+        message="Review:",
+        emit=["approved", "rejected"],
+        execution_progress={
+            "pending_events": {"combine": ["other_start"]},
+            "fired_or_listeners": ["or_m_other"],
+            "completed_methods": ["other_start"],
+        },
+    )
+
+    restored = PausedReview.model_validate_json(
+        PausedReview(context=context).model_dump_json()
+    )
+
+    assert restored.context == context
+    assert TypeAdapter(PendingFeedbackContext).validate_python(context) == context
 
 
 def _chained_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
