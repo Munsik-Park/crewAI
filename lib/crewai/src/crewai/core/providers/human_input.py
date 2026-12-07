@@ -120,13 +120,21 @@ class _ConsoleTurn:
         threading.Thread(target=reader, name="crewai-console-read", daemon=True).start()
         return read
 
+    def _drop_unclaimed_line(self) -> None:
+        """Discard a line that came in when no prompt is left to take it."""
+        read = self.shared
+        if self.holder is None and not self.waiting and read is not None and read.done:
+            self.shared = None
+
     def prompt(self, show: Callable[[], None], withdrawable: bool) -> str:
         """Show a prompt on its turn and return the line typed for it.
 
         A withdrawable prompt raises ``_Withdrawn`` once its run is abandoned,
-        whether it is still waiting for its turn or already reading; a read it
-        started stays pending for the next prompt. Every wait is made in short
-        slices, so a pending ``KeyboardInterrupt`` is raised in the waiting thread.
+        whether it is still waiting for its turn or already reading, and a line
+        that arrives after that is never its answer. A read it started stays
+        pending, and its line goes to the next prompt waiting for the turn, if
+        any. Every wait is made in short slices, so a pending
+        ``KeyboardInterrupt`` is raised in the waiting thread.
         """
         me = object()
         with self.cond:
@@ -138,6 +146,7 @@ class _ConsoleTurn:
                     self.cond.wait(_SLICE)
             except BaseException:
                 self.waiting.remove(me)
+                self._drop_unclaimed_line()
                 self.cond.notify_all()
                 raise
             self.waiting.popleft()
@@ -154,18 +163,19 @@ class _ConsoleTurn:
                 return input()
             with self.cond:
                 while True:
+                    if withdrawable and _run_abandoned():
+                        raise _Withdrawn
                     read = self.shared
                     if read is not None and read.done:
                         self.shared = None
                         if read.error is not None:
                             raise read.error
                         return read.line or ""
-                    if withdrawable and _run_abandoned():
-                        raise _Withdrawn
                     self.cond.wait(_SLICE)
         finally:
             with self.cond:
                 self.holder = None
+                self._drop_unclaimed_line()
                 self.cond.notify_all()
 
 
