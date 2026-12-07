@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 import threading
@@ -4263,6 +4263,178 @@ def test_start_step_listening_to_its_own_outcome_reruns_after_resume():
         result = approving.resume("ship it")
 
     assert result == "published:ship it"
+
+
+class _ResumeDispatchRun:
+    """What the steps of RESUME_DISPATCH_YAML record, and the gate that lets
+    `other_start` complete while `draft` is reviewed."""
+
+    def __init__(self) -> None:
+        self.reset(reply=None)
+
+    def reset(self, reply: str | None) -> None:
+        self.reply = reply
+        self.requested = threading.Event()
+        self.other_start_done = threading.Event()
+        self._lock = threading.Lock()
+        self._ran: list[str] = []
+
+    def record(self, name: str) -> None:
+        with self._lock:
+            self._ran.append(name)
+
+    def take(self) -> Counter[str]:
+        with self._lock:
+            ran = Counter(self._ran)
+            self._ran.clear()
+        return ran
+
+
+_RESUME_DISPATCH = _ResumeDispatchRun()
+
+
+def _resume_dispatch_draft(flow):
+    _RESUME_DISPATCH.record("draft")
+    return "draft-out"
+
+
+def _resume_dispatch_other_start(flow):
+    _RESUME_DISPATCH.record("other_start")
+    if not _RESUME_DISPATCH.requested.wait(10):
+        raise AssertionError("the review was never requested")
+    return "other-out"
+
+
+def _resume_dispatch_release(flow):
+    _RESUME_DISPATCH.record("release")
+    _RESUME_DISPATCH.other_start_done.set()
+
+
+def _resume_dispatch_audit(flow, result):
+    _RESUME_DISPATCH.record("audit")
+    return "audit-out"
+
+
+def _resume_dispatch_combine(flow):
+    _RESUME_DISPATCH.record("combine")
+    return "combine-out"
+
+
+def _resume_dispatch_or_m_other(flow):
+    _RESUME_DISPATCH.record("or_m_other")
+    return "or-out"
+
+
+def _resume_dispatch_publish(flow, result):
+    _RESUME_DISPATCH.record("publish")
+    return "publish-out"
+
+
+class GatedReviewProvider:
+    """Answers or pauses the review only once `other_start` has completed."""
+
+    def request_feedback(self, context, flow):
+        _RESUME_DISPATCH.requested.set()
+        if not _RESUME_DISPATCH.other_start_done.wait(10):
+            raise AssertionError("other_start did not complete during the review")
+        if _RESUME_DISPATCH.reply is not None:
+            return _RESUME_DISPATCH.reply
+        raise HumanFeedbackPending(context=context)
+
+
+RESUME_DISPATCH_YAML = f"""
+schema: crewai.flow/v1
+name: ResumeDispatchFlow
+persist:
+  enabled: true
+  persistence:
+    persistence_type: DefinitionStoreBackend
+    store: hitl-resume-dispatch
+methods:
+  draft:
+    do:
+      ref: {__name__}:_resume_dispatch_draft
+    start: true
+    human_feedback:
+      message: "Review:"
+      emit: [approved, rejected]
+      llm: gpt-4o-mini
+      provider: {__name__}:GatedReviewProvider
+  other_start:
+    do:
+      ref: {__name__}:_resume_dispatch_other_start
+    start: true
+  release:
+    do:
+      ref: {__name__}:_resume_dispatch_release
+    listen: other_start
+  audit:
+    do:
+      ref: {__name__}:_resume_dispatch_audit
+    listen: draft
+  combine:
+    do:
+      ref: {__name__}:_resume_dispatch_combine
+    listen:
+      and: [draft, other_start]
+  or_m_other:
+    do:
+      ref: {__name__}:_resume_dispatch_or_m_other
+    listen:
+      or: [draft, other_start]
+  publish:
+    do:
+      ref: {__name__}:_resume_dispatch_publish
+    listen: approved
+"""
+
+
+def _resume_dispatch_runs() -> tuple[Counter[str], Counter[str], Counter[str]]:
+    """Run the flow answered without pausing, then paused, restored and resumed."""
+    definition = FlowDefinition.from_declaration(contents=RESUME_DISPATCH_YAML)
+
+    _RESUME_DISPATCH.reset(reply="approved")
+    answered_flow = Flow.from_declaration(contents=definition)
+    with patch.object(answered_flow, "_collapse_to_outcome", return_value="approved"):
+        answered_flow.kickoff()
+    answered = _RESUME_DISPATCH.take()
+
+    _RESUME_DISPATCH.reset(reply=None)
+    pending = Flow.from_declaration(contents=definition).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    kickoff = _RESUME_DISPATCH.take()
+
+    resumed_flow = Flow.from_pending(
+        pending.context.flow_id,
+        DefinitionStoreBackend(store="hitl-resume-dispatch"),
+        definition=definition,
+    )
+    with patch.object(resumed_flow, "_collapse_to_outcome", return_value="approved"):
+        resumed_flow.resume("approved")
+    return answered, kickoff, _RESUME_DISPATCH.take()
+
+
+def test_definition_built_resume_runs_the_reviewed_step_listener():
+    answered, kickoff, resumed = _resume_dispatch_runs()
+
+    assert answered["audit"] == 1
+    assert kickoff["audit"] + resumed["audit"] == answered["audit"]
+    assert resumed["publish"] == answered["publish"] == 1
+
+
+def test_definition_built_resume_runs_a_join_whose_member_completed_before_the_pause():
+    answered, kickoff, resumed = _resume_dispatch_runs()
+
+    assert kickoff["other_start"] == 1
+    assert answered["combine"] == 1
+    assert kickoff["combine"] + resumed["combine"] == answered["combine"]
+
+
+def test_definition_built_resume_does_not_fire_an_or_listener_again():
+    answered, kickoff, resumed = _resume_dispatch_runs()
+
+    assert kickoff["or_m_other"] == 1
+    assert kickoff["or_m_other"] + resumed["or_m_other"] == answered["or_m_other"]
 
 
 @pytest.mark.parametrize("router", [False, True])
