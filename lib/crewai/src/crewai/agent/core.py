@@ -282,7 +282,11 @@ class Agent(BaseAgent):
     )
     max_execution_time: int | None = Field(
         default=None,
-        description="Maximum execution time in seconds for an agent to execute a task",
+        description=(
+            "Maximum execution time in seconds for an agent to execute a task. "
+            "When it passes, TimeoutError is raised; the task's work is not "
+            "stopped and runs on in the background to its end."
+        ),
     )
     step_callback: SerializableCallable | None = Field(
         default=None,

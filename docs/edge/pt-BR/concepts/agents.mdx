@@ -48,7 +48,7 @@ O Construtor Visual de Agentes permite:
 | **Function Calling LLM** _(opcional)_   | `function_calling_llm`   | `Optional[Any]`                       | Modelo de linguagem usado para chamada de ferramentas, sobrescreve LLM principal se especificado.         |
 | **Max Iterations** _(opcional)_         | `max_iter`               | `int`                                 | Número máximo de iterações antes do agente fornecer sua melhor resposta. Padrão: 20.                      |
 | **Max RPM** _(opcional)_                | `max_rpm`                | `Optional[int]`                       | Quantidade máxima de requisições por minuto para evitar limites de taxa.                                  |
-| **Max Execution Time** _(opcional)_     | `max_execution_time`     | `Optional[int]`                       | Tempo máximo (em segundos) de execução da tarefa.                                                         |
+| **Max Execution Time** _(opcional)_     | `max_execution_time`     | `Optional[int]`                       | Tempo máximo (em segundos) de execução da tarefa. Quando ele passa, `TimeoutError` é lançado e a execução da tarefa continua em segundo plano; veja Controle de Execução abaixo. |
 | **Verbose** _(opcional)_                | `verbose`                | `bool`                                | Habilita logs detalhados de execução para depuração. Padrão: False.                                       |
 | **Allow Delegation** _(opcional)_       | `allow_delegation`       | `bool`                                | Permite que o agente delegue tarefas para outros agentes. Padrão: False.                                  |
 | **Step Callback** _(opcional)_          | `step_callback`          | `Optional[Any]`                       | Função chamada após cada passo do agente, sobrescreve callback da equipe.                                 |
@@ -325,9 +325,24 @@ multimodal_agent = Agent(
 #### Controle de Execução
 
 - `max_iter`: Número máximo de tentativas antes da melhor resposta
-- `max_execution_time`: Tempo limite em segundos
+- `max_execution_time`: Tempo limite em segundos (veja abaixo)
 - `max_rpm`: Limite de requisições por minuto
 - `max_retry_limit`: Tentativas de correção em erros
+
+Quando `max_execution_time` passa, `TimeoutError` é lançado. A execução da tarefa em andamento não é interrompida: ela continua em segundo plano até o fim e mantém as threads que usa até lá.
+
+- **O que a execução ainda pode fazer.** Até terminar, ela ainda pode chamar o LLM e ferramentas, emitir eventos, salvar na memória quando a memória está configurada, e delegar tarefas ou fazer perguntas a outros agentes. Uma tarefa ou pergunta que ela delegou também é executada até o fim, e as tentativas que falharem são repetidas como de costume. O resultado da execução, incluindo a saída de uma ferramenta `result_as_answer`, é descartado.
+- **Treinamento.** No modo de treinamento (`crew.train`), a execução não inicia nenhuma gravação de dados de treinamento depois que `TimeoutError` é lançado. Uma gravação já em andamento nesse momento termina antes que o crewAI volte a ler ou limpar o arquivo de treinamento.
+- **Entrada humana.** A execução não pede entrada humana depois que `TimeoutError` é lançado:
+  - Um prompt de feedback da execução que esteja aguardando ou já exibido pela entrada de console padrão do crewAI é retirado, e a resposta atual da tarefa é mantida.
+  - Um provedor de human input personalizado que já esteja aguardando uma resposta não é interrompido.
+  - Prompts dos seus próprios hooks (`request_human_input`) não são retirados. Eles são exibidos um de cada vez junto com os prompts de feedback de tarefas do crewAI, então o prompt de uma tarefa posterior só aparece depois que um desses prompts for respondido.
+  - Se o prompt de console padrão do crewAI da execução estava sendo exibido quando `TimeoutError` foi lançado, o prompt é retirado, mas a leitura que ele iniciou continua pendente. A próxima linha digitada no console vai para o próximo prompt de um destes dois tipos, se houver um aguardando: o prompt de human input de uma tarefa (`human_input=True`, incluindo feedback de treinamento) feito pelo provedor de console padrão do crewAI em uma execução síncrona, ou um prompt de hook `request_human_input`. Caso contrário, essa linha é descartada. Qualquer outra leitura de console iniciada depois recebe apenas as linhas seguintes. Isso inclui a leitura de console de um provedor de human input personalizado posterior, o prompt da API async nativa (`Crew.akickoff`, `Agent.aexecute_task`), os prompts de `ask()` e de human feedback do Flow, e o próprio `input()` do seu programa.
+  - Se a leitura de console de um provedor de human input personalizado, ou um prompt de hook, da execução estava sendo exibido quando `TimeoutError` foi lançado, ele mantém sua leitura. A próxima linha digitada vai para ele, e a execução continua em segundo plano com essa resposta.
+- **Saída do processo.** Se o processo Python terminar enquanto a execução ainda estiver em andamento, o término espera a chamada atual de LLM ou de ferramenta da execução, ou a resposta a um prompt de hook que ela esteja exibindo. A execução então para com um erro, que pode ser impresso.
+- **Tarefas posteriores.** Uma tarefa posterior no mesmo agente, ou em um agente para o qual a execução delegou, é executada separadamente e não espera pela execução. As execuções dela em outros agentes não ocupam esses agentes, e suas falhas não contam para o `max_retry_limit` desses agentes em outras tarefas.
+- **Async.** Pela API async nativa, a execução é cancelada no próximo `await`. Uma chamada que já esteja rodando em uma thread de trabalho termina, e seu resultado é descartado.
+- **Outras interrupções.** O mesmo vale quando quem chamou para de esperar por outro motivo, como Ctrl+C. A exceção chega imediatamente a quem chamou, e a execução continua em segundo plano como após um timeout.
 
 #### Execução de Código
 
