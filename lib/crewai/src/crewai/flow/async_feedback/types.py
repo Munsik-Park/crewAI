@@ -130,7 +130,9 @@ class PendingFeedbackContext:
             flow paused, in completion order, each converted to a JSON-native
             value (objects that are not become dicts or strings).
             ``Flow.from_pending`` restores them so listeners read
-            ``outputs.<method>`` and ``method_outputs`` as without pausing.
+            ``outputs.<method>`` as without pausing. ``method_outputs`` reads
+            as without pausing only for JSON values; other outputs arrive
+            there in the converted form.
             ``None`` in the same cases as ``execution_progress``.
         reached_as_start: Whether the reviewed method was running as a start
             method rather than as a listener when the flow paused; on resume
