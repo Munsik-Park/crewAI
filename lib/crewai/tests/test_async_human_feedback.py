@@ -3292,9 +3292,10 @@ def test_paused_event_handler_cannot_change_how_the_saved_review_was_reached(
     assert saved is ref_saved
 
 
-def test_router_text_is_not_stored_in_the_pending_record(tmp_path: Any) -> None:
+def test_router_text_is_not_in_the_stored_execution_progress(tmp_path: Any) -> None:
     """The execution progress stored with the pause keeps only names a listener's
-    own condition names: no router text."""
+    own condition names: no router text. The router's output itself is stored in
+    the record's `earlier_outputs`, which this test does not check."""
     text = "free text a router returned 4242"
 
     class RouterTextFlow(Flow):
