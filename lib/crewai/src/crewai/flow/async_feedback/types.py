@@ -8,14 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Protocol,
-    TypeGuard,
-    TypedDict,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
+
+# pydantic accepts typing.TypedDict only from Python 3.12 on.
+from typing_extensions import TypedDict
 
 
 if TYPE_CHECKING:
