@@ -251,13 +251,17 @@ def abandon_unless_done(
     into this call is held until the sweep is done, and the latest one is
     returned; the caller then raises it, or the exception it was handling.
     """
-    done = threading.Event()
     later: BaseException | None = None
+    done: threading.Event | None = None
     finished: bool | None = None
     handed = False
     inline = False
     while True:
         try:
+            if done is None:
+                # Made inside the holding: constructing it runs Python code, where
+                # an interruption could otherwise escape before any sweep.
+                done = threading.Event()
             if finished is None:
                 finished = bool(future.done())
             if finished:
@@ -276,6 +280,6 @@ def abandon_unless_done(
                 break
         except BaseException as error:
             later = error
-    if inline:
+    if inline and done is not None:
         _sweep(region, agent, captured, done)
     return later
