@@ -1084,12 +1084,14 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         result: list[str] = self.memory.extract_memories(content)
         return result
 
-    def _execution_progress_snapshot(self) -> ExecutionProgress:
+    def _execution_progress_snapshot(self, paused_method: str) -> ExecutionProgress:
         """Copy the listener bookkeeping that a resumed run needs.
 
         Each partly met condition keeps only the trigger names that condition
         declares, so router return values and other triggers it does not name
         are left out; a condition left with none of its names is dropped.
+        A fired ``or_`` listener is kept only if it completed or its condition
+        names ``paused_method``.
         """
         pending_events: dict[str, list[str]] = {}
         for key, seen in self._pending_events.items():
@@ -1109,7 +1111,19 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
             if kept:
                 pending_events[key_str] = kept
         with self._or_listeners_lock:
-            fired_or_listeners = sorted(map(str, self._fired_or_listeners))
+            fired = set(self._fired_or_listeners)
+        # A fired listener that has not completed was interrupted by the pause
+        # and must run again on its next trigger, unless its condition names
+        # the paused method: that one fires once whether or not it finished.
+        fired_or_listeners = sorted(
+            str(name)
+            for name in fired
+            if name in self._completed_methods
+            or (
+                (condition := self._listen_condition(name)) is not None
+                and paused_method in _iter_condition_events(condition)
+            )
+        )
         return ExecutionProgress(
             pending_events=pending_events,
             fired_or_listeners=fired_or_listeners,
@@ -1695,7 +1709,9 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     else self._state.model_dump()
                 )
                 # Same cut as at kickoff: taken with the state, attached at the save.
-                execution_progress = self._execution_progress_snapshot()
+                execution_progress = self._execution_progress_snapshot(
+                    e.context.method_name
+                )
                 earlier_outputs = self._earlier_outputs_snapshot()
                 future = crewai_event_bus.emit(
                     self,
@@ -2554,7 +2570,9 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     # outputs saved count only completions whose writes are in
                     # state_data; attached to the context only at the save, so
                     # paused-event handlers cannot change them.
-                    execution_progress = self._execution_progress_snapshot()
+                    execution_progress = self._execution_progress_snapshot(
+                        e.context.method_name
+                    )
                     earlier_outputs = self._earlier_outputs_snapshot()
                     # Emit flow paused event
                     future = crewai_event_bus.emit(
