@@ -3204,6 +3204,94 @@ def test_paused_event_handler_cannot_change_the_saved_progress(
     assert tampered == reference
 
 
+def _reached_as_start_saved_at(
+    site: str, shape: str, db_path: str, *, tamper: bool
+) -> tuple[list[bool | None], bool | None]:
+    """Pause at `r1` (kickoff site) or at `r2` while `r1` is resumed (resume site),
+    with the paused review reached as a start method or as a listener. Return
+    what a FlowPausedEvent handler found in the pending context's
+    `reached_as_start` and the value stored with that pause. With `tamper`, the
+    handler writes the opposite value there."""
+    provider = _ContextKeepingProvider()
+    r1_trigger = (
+        listen("seed") if site == "kickoff" and shape == "listener" else start()
+    )
+    # At the resume site `route` turns r1's "go" into "next", on which `r2` runs
+    # through the start path (a conditional start method) or as a listener.
+    r2_trigger = start("next") if shape == "start" else listen("next")
+
+    class ReachedReviewFlow(Flow):
+        @start()
+        def seed(self) -> str:
+            return "seed-out"
+
+        @r1_trigger
+        @_review(provider, "go", "stop")
+        def r1(self) -> str:
+            return "r1-out"
+
+        @router("go")
+        def route(self) -> str:
+            return "next"
+
+        @r2_trigger
+        @_review(provider, "approved", "rejected")
+        def r2(self) -> str:
+            return "r2-out"
+
+    paused_method = "r1" if site == "kickoff" else "r2"
+    seen: list[bool | None] = []
+
+    def on_paused(source: Any, event: FlowPausedEvent) -> None:
+        if event.method_name != paused_method:
+            return
+        context = provider.contexts[-1]
+        if site == "resume":
+            assert source.pending_feedback is context
+        seen.append(context.reached_as_start)
+        if tamper:
+            context.reached_as_start = shape != "start"
+
+    persistence = SQLiteFlowPersistence(db_path)
+    with crewai_event_bus.scoped_handlers():
+        crewai_event_bus.on(FlowPausedEvent)(on_paused)
+        pending = ReachedReviewFlow(persistence=persistence).kickoff()
+        assert isinstance(pending, HumanFeedbackPending)
+        assert pending.context.method_name == "r1"
+        if site == "resume":
+            flow = ReachedReviewFlow.from_pending(pending.context.flow_id, persistence)
+            with patch.object(flow, "_collapse_to_outcome", return_value="go"):
+                pending = flow.resume("go")
+            assert isinstance(pending, HumanFeedbackPending)
+            assert pending.context.method_name == "r2"
+
+    loaded = persistence.load_pending_feedback(pending.context.flow_id)
+    assert loaded is not None
+    return seen, loaded[1].reached_as_start
+
+
+@pytest.mark.parametrize("shape", ["start", "listener"])
+@pytest.mark.parametrize("site", ["kickoff", "resume"])
+def test_paused_event_handler_cannot_change_how_the_saved_review_was_reached(
+    site: str, shape: str, tmp_path: Any
+) -> None:
+    """As for the progress, a FlowPausedEvent handler finds no `reached_as_start`
+    in the pending context yet, and what it writes there does not reach the
+    value saved with the pause: True for a review reached as a start method,
+    False for one reached as a listener."""
+    ref_seen, ref_saved = _reached_as_start_saved_at(
+        site, shape, str(tmp_path / "ref.db"), tamper=False
+    )
+    seen, saved = _reached_as_start_saved_at(
+        site, shape, str(tmp_path / "tampered.db"), tamper=True
+    )
+
+    assert ref_saved is (shape == "start")
+    assert ref_seen == [None]
+    assert seen == [None]
+    assert saved is ref_saved
+
+
 def test_router_text_is_not_stored_in_the_pending_record(tmp_path: Any) -> None:
     """The execution progress stored with the pause keeps only names a listener's
     own condition names: no router text."""
