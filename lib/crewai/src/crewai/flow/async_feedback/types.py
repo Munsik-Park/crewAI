@@ -132,6 +132,11 @@ class PendingFeedbackContext:
             ``Flow.from_pending`` restores them so listeners read
             ``outputs.<method>`` and ``method_outputs`` as without pausing.
             ``None`` in the same cases as ``execution_progress``.
+        reached_as_start: Whether the reviewed method was running as a start
+            method rather than as a listener when the flow paused; on resume
+            the outcome of a review reached as a listener re-arms the fired
+            ``or_`` listeners on it. ``None`` in the same cases as
+            ``execution_progress``.
 
     Example:
         ```python
@@ -161,6 +166,7 @@ class PendingFeedbackContext:
     trace_context: tuple[int, int] | None = None
     execution_progress: ExecutionProgress | None = None
     earlier_outputs: list[EarlierMethodOutput] | None = None
+    reached_as_start: bool | None = None
 
     @staticmethod
     def _make_json_safe(value: Any) -> Any:
@@ -209,6 +215,7 @@ class PendingFeedbackContext:
             "trace_context": list(self.trace_context) if self.trace_context else None,
             "execution_progress": _copy_execution_progress(self.execution_progress),
             "earlier_outputs": _copy_earlier_outputs(self.earlier_outputs),
+            "reached_as_start": self.reached_as_start,
         }
 
     @classmethod
@@ -235,6 +242,10 @@ class PendingFeedbackContext:
         ):
             trace_context = None
 
+        reached_as_start = data.get("reached_as_start")
+        if not isinstance(reached_as_start, bool):
+            reached_as_start = None
+
         return cls(
             flow_id=data["flow_id"],
             flow_class=data["flow_class"],
@@ -252,6 +263,7 @@ class PendingFeedbackContext:
             else None,
             execution_progress=_copy_execution_progress(data.get("execution_progress")),
             earlier_outputs=_copy_earlier_outputs(data.get("earlier_outputs")),
+            reached_as_start=reached_as_start,
         )
 
 

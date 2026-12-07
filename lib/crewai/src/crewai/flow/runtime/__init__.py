@@ -811,6 +811,9 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
     _cel_now: datetime | None = PrivateAttr(default=None)
     _event_futures: list[Future[None]] = PrivateAttr(default_factory=list)
     _pending_feedback_context: PendingFeedbackContext | None = PrivateAttr(default=None)
+    _start_method_pauses: list[PendingFeedbackContext] = PrivateAttr(
+        default_factory=list
+    )
     _human_feedback_method_outputs: dict[str, Any] = PrivateAttr(default_factory=dict)
     _input_history: list[InputHistoryEntry] = PrivateAttr(default_factory=list)
     _state: Any = PrivateAttr(default=None)
@@ -1149,6 +1152,13 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 )
             records.append(record)
         return records
+
+    def _take_paused_as_start(self, context: PendingFeedbackContext) -> bool:
+        """Whether the pause with ``context`` was raised by a start method's own
+        review; forgets the start-method pauses recorded so far."""
+        paused_as_start = any(paused is context for paused in self._start_method_pauses)
+        self._start_method_pauses.clear()
+        return paused_as_start
 
     def _clear_or_listeners(self) -> None:
         """Clear fired OR listeners for cyclic flows."""
@@ -1678,9 +1688,15 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 # the outcome's listeners start.
                 reviewed_method = FlowMethodName(context.method_name)
                 await self._execute_listeners(reviewed_method, collapsed_outcome)
-                if reviewed_method not in self._start_method_names():
-                    # A routed review that listens emits its outcome as a router
-                    # result, which re-arms the fired or_() listeners on it.
+                reached_as_start = (
+                    context.reached_as_start
+                    if context.reached_as_start is not None
+                    else reviewed_method in self._start_method_names()
+                )
+                if not reached_as_start:
+                    # A routed review reached as a listener emits its outcome as
+                    # a router result, which re-arms the fired or_() listeners
+                    # on it.
                     self._rearm_or_listeners_for_trigger(
                         FlowMethodName(collapsed_outcome)
                     )
@@ -1713,6 +1729,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     e.context.method_name
                 )
                 earlier_outputs = self._earlier_outputs_snapshot()
+                paused_as_start = self._take_paused_as_start(e.context)
                 future = crewai_event_bus.emit(
                     self,
                     FlowPausedEvent(
@@ -1731,6 +1748,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     e.context.trace_context = session.context.otel_resume_context
                 e.context.execution_progress = execution_progress
                 e.context.earlier_outputs = earlier_outputs
+                e.context.reached_as_start = paused_as_start
                 self.persistence.save_pending_feedback(
                     flow_uuid=e.context.flow_id,
                     context=e.context,
@@ -2574,6 +2592,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                         e.context.method_name
                     )
                     earlier_outputs = self._earlier_outputs_snapshot()
+                    paused_as_start = self._take_paused_as_start(e.context)
                     # Emit flow paused event
                     future = crewai_event_bus.emit(
                         self,
@@ -2605,6 +2624,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                         e.context.trace_context = session.context.otel_resume_context
                     e.context.execution_progress = execution_progress
                     e.context.earlier_outputs = earlier_outputs
+                    e.context.reached_as_start = paused_as_start
                     self.persistence.save_pending_feedback(
                         flow_uuid=e.context.flow_id,
                         context=e.context,
@@ -2975,9 +2995,16 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         method = self._methods[start_method_name]
         enhanced_method = self._inject_trigger_payload_for_start_method(method)
 
-        result, finished_event_id = await self._execute_method(
-            start_method_name, enhanced_method
-        )
+        try:
+            result, finished_event_id = await self._execute_method(
+                start_method_name, enhanced_method
+            )
+        except HumanFeedbackPending as e:
+            if e.context.method_name == start_method_name:
+                # Kept aside until the pause is saved, so that paused-event
+                # handlers cannot see or change how the review was reached.
+                self._start_method_pauses.append(e.context)
+            raise
 
         # If start method is a router, use its result as an additional trigger
         if self._is_router(start_method_name) and result is not None:
