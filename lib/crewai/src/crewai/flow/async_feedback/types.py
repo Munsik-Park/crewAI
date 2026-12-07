@@ -8,11 +8,62 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Protocol,
+    TypeGuard,
+    TypedDict,
+    runtime_checkable,
+)
 
 
 if TYPE_CHECKING:
     from crewai.flow.flow import Flow
+
+
+class ExecutionProgress(TypedDict):
+    """Listener bookkeeping of a paused flow, restored on resume.
+
+    Attributes:
+        pending_events: Partly met listener conditions, by listener key, with
+            the trigger names of that condition that have already occurred.
+        fired_or_listeners: Multi-event ``or_`` listeners that already fired.
+        completed_methods: Methods that completed before the flow paused.
+    """
+
+    pending_events: dict[str, list[str]]
+    fired_or_listeners: list[str]
+    completed_methods: list[str]
+
+
+def _is_str_list(value: Any) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _copy_execution_progress(value: Any) -> ExecutionProgress | None:
+    """Return a JSON-native copy of ``value``, or ``None`` if it is not shaped
+    like ``ExecutionProgress``."""
+    if not isinstance(value, dict):
+        return None
+    pending_events = value.get("pending_events")
+    fired_or_listeners = value.get("fired_or_listeners")
+    completed_methods = value.get("completed_methods")
+    if not (
+        isinstance(pending_events, dict)
+        and all(
+            isinstance(key, str) and _is_str_list(names)
+            for key, names in pending_events.items()
+        )
+        and _is_str_list(fired_or_listeners)
+        and _is_str_list(completed_methods)
+    ):
+        return None
+    return ExecutionProgress(
+        pending_events={key: list(names) for key, names in pending_events.items()},
+        fired_or_listeners=list(fired_or_listeners),
+        completed_methods=list(completed_methods),
+    )
 
 
 @dataclass
@@ -43,6 +94,14 @@ class PendingFeedbackContext:
             new uuid. New pauses always store a value.
         trace_context: Previous trace and root span IDs, used to link the resumed
             execution segment. Absent when execution tracing was disabled.
+        execution_progress: Which listener conditions were partly met, which
+            ``or_`` listeners had fired and which methods had completed when
+            the flow paused; ``Flow.from_pending`` restores it so joins and
+            fire-once listeners continue on resume. It holds only method and
+            trigger names that the flow's definition declares, never state
+            values, outputs or feedback. ``None`` only for pending rows
+            persisted before this field existed; resume then starts with no
+            such progress. New pauses always store a value.
 
     Example:
         ```python
@@ -70,6 +129,7 @@ class PendingFeedbackContext:
     requested_at: datetime = field(default_factory=datetime.now)
     execution_uuid: str | None = None
     trace_context: tuple[int, int] | None = None
+    execution_progress: ExecutionProgress | None = None
 
     @staticmethod
     def _make_json_safe(value: Any) -> Any:
@@ -116,6 +176,7 @@ class PendingFeedbackContext:
             "requested_at": self.requested_at.isoformat(),
             "execution_uuid": self.execution_uuid,
             "trace_context": list(self.trace_context) if self.trace_context else None,
+            "execution_progress": _copy_execution_progress(self.execution_progress),
         }
 
     @classmethod
@@ -157,6 +218,7 @@ class PendingFeedbackContext:
             trace_context=(trace_context[0], trace_context[1])
             if trace_context
             else None,
+            execution_progress=_copy_execution_progress(data.get("execution_progress")),
         )
 
 

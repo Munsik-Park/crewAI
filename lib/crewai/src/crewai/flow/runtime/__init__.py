@@ -85,6 +85,7 @@ from crewai.execution import (
     get_execution_uuid,
 )
 from crewai.flow.async_feedback.types import (
+    ExecutionProgress,
     HumanFeedbackPending,
     HumanFeedbackProvider,
     PendingFeedbackContext,
@@ -1081,6 +1082,38 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         result: list[str] = self.memory.extract_memories(content)
         return result
 
+    def _execution_progress_snapshot(self) -> ExecutionProgress:
+        """Copy the listener bookkeeping that a resumed run needs.
+
+        Each partly met condition keeps only the trigger names that condition
+        declares, so router return values and other triggers it does not name
+        are left out; a condition left with none of its names is dropped.
+        """
+        pending_events: dict[str, list[str]] = {}
+        for key, seen in self._pending_events.items():
+            key_str = str(key)
+            is_start_key = key_str.startswith("start:")
+            method_name = key_str.removeprefix("start:") if is_start_key else key_str
+            if method_name not in self._definition.methods:
+                continue
+            condition = (
+                self._start_condition(FlowMethodName(method_name))
+                if is_start_key
+                else self._listen_condition(FlowMethodName(method_name))
+            )
+            if condition is None:
+                continue
+            kept = sorted(seen & set(_iter_condition_events(condition)))
+            if kept:
+                pending_events[key_str] = kept
+        with self._or_listeners_lock:
+            fired_or_listeners = sorted(map(str, self._fired_or_listeners))
+        return ExecutionProgress(
+            pending_events=pending_events,
+            fired_or_listeners=fired_or_listeners,
+            completed_methods=sorted(map(str, self._completed_methods)),
+        )
+
     def _clear_or_listeners(self) -> None:
         """Clear fired OR listeners for cyclic flows."""
         with self._or_listeners_lock:
@@ -1319,6 +1352,18 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         instance._initialize_state(state_data)
         instance._pending_feedback_context = pending_context
         instance._is_execution_resuming = True
+        progress = pending_context.execution_progress
+        if progress is not None:
+            instance._pending_events = {
+                PendingListenerKey(key): set(names)
+                for key, names in progress["pending_events"].items()
+            }
+            instance._fired_or_listeners = {
+                FlowMethodName(name) for name in progress["fired_or_listeners"]
+            }
+            instance._completed_methods = {
+                FlowMethodName(name) for name in progress["completed_methods"]
+            }
         # Seed the match id so the resume-phase listener filters its own
         # LLM events (which run with `current_flow_id == instance.flow_id`)
         # instead of dropping or absorbing unrelated ones. Must stay
@@ -1588,6 +1633,17 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
         try:
             if emit and collapsed_outcome:
+                # As in a run that is not paused: the reviewed method's own
+                # listeners and routers get the outcome label and finish before
+                # the outcome's listeners start.
+                reviewed_method = FlowMethodName(context.method_name)
+                await self._execute_listeners(reviewed_method, collapsed_outcome)
+                if reviewed_method not in self._start_method_names():
+                    # A routed review that listens emits its outcome as a router
+                    # result, which re-arms the fired or_() listeners on it.
+                    self._rearm_or_listeners_for_trigger(
+                        FlowMethodName(collapsed_outcome)
+                    )
                 await self._execute_listeners(
                     FlowMethodName(collapsed_outcome),
                     result,
@@ -1612,6 +1668,8 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     if isinstance(self._state, dict)
                     else self._state.model_dump()
                 )
+                # Same cut as at kickoff: taken with the state, attached at the save.
+                execution_progress = self._execution_progress_snapshot()
                 future = crewai_event_bus.emit(
                     self,
                     FlowPausedEvent(
@@ -1628,6 +1686,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     await asyncio.wrap_future(future)
                 if session := get_trace_session():
                     e.context.trace_context = session.context.otel_resume_context
+                e.context.execution_progress = execution_progress
                 self.persistence.save_pending_feedback(
                     flow_uuid=e.context.flow_id,
                     context=e.context,
@@ -2463,6 +2522,11 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                         if isinstance(self._state, dict)
                         else self._state.model_dump()
                     )
+                    # Taken together with the state so that the progress saved
+                    # counts only completions whose writes are in state_data;
+                    # attached to the context only at the save, so paused-event
+                    # handlers cannot change it.
+                    execution_progress = self._execution_progress_snapshot()
                     # Emit flow paused event
                     future = crewai_event_bus.emit(
                         self,
@@ -2492,6 +2556,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
                     if session := get_trace_session():
                         e.context.trace_context = session.context.otel_resume_context
+                    e.context.execution_progress = execution_progress
                     self.persistence.save_pending_feedback(
                         flow_uuid=e.context.flow_id,
                         context=e.context,
