@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from crewai_core.printer import PRINTER
 
+from crewai.core.providers.human_input import _console_prompt
 from crewai.events.event_listener import event_listener
 from crewai.hooks.dispatch import (
     HookAborted,
@@ -94,6 +95,13 @@ class ToolCallHookContext:
         waits for their input, and then resumes live updates. This is useful for
         approval gates, reviewing tool results, or getting human feedback during execution.
 
+        crewAI's console prompts are shown one at a time: while another one is
+        showing (a task's human-input prompt or another hook's), this prompt
+        waits for its turn and is shown once that prompt has been answered. If a
+        task's prompt was withdrawn with a notice while it was still reading, this
+        prompt is shown only after the next line typed at the console, which is
+        discarded.
+
         Args:
             prompt: Custom message to display to the user
             default_message: Message shown after the prompt
@@ -113,19 +121,25 @@ class ToolCallHookContext:
             ...     return None  # Allow execution
         """
 
-        event_listener.formatter.pause_live_updates()
+        paused = False
 
-        try:
+        def show() -> None:
+            nonlocal paused
+            event_listener.formatter.pause_live_updates()
+            paused = True
             PRINTER.print(content=f"\n{prompt}", color="bold_yellow")
             PRINTER.print(content=default_message, color="cyan")
-            response = input().strip()
+
+        try:
+            response = _console_prompt(show, withdrawable=False).strip()
 
             if response:
                 PRINTER.print(content="\nProcessing your input...", color="cyan")
 
             return response
         finally:
-            event_listener.formatter.resume_live_updates()
+            if paused:
+                event_listener.formatter.resume_live_updates()
 
 
 # The legacy registries are aliased to the generic dispatcher's global hook

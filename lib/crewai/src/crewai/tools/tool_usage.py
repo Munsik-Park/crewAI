@@ -417,7 +417,9 @@ class ToolUsage:
                         data["result_as_answer"] = result_as_answer
 
                     if self.agent and hasattr(self.agent, "tools_results"):
-                        self.agent.tools_results.append(data)
+                        from crewai.agent._abandonment import record_tool_result
+
+                        record_tool_result(self.agent, data)
 
                     if available_tool and hasattr(
                         available_tool, "_increment_usage_count"
@@ -674,7 +676,9 @@ class ToolUsage:
                         data["result_as_answer"] = result_as_answer
 
                     if self.agent and hasattr(self.agent, "tools_results"):
-                        self.agent.tools_results.append(data)
+                        from crewai.agent._abandonment import record_tool_result
+
+                        record_tool_result(self.agent, data)
 
                     if available_tool and hasattr(
                         available_tool, "_increment_usage_count"

@@ -247,7 +247,20 @@ def process_tool_results(agent: Agent, result: Any) -> Any:
     Returns:
         The final result, potentially overridden by tool result_as_answer.
     """
-    for tool_result in agent.tools_results:
+    return result_from_tool_results(agent.tools_results, result)
+
+
+def result_from_tool_results(tool_results: list[dict[str, Any]], result: Any) -> Any:
+    """The output of the last ``result_as_answer`` tool among ``tool_results``, else ``result``.
+
+    Args:
+        tool_results: Tool results in the order they were recorded.
+        result: The current result.
+
+    Returns:
+        The final result, potentially overridden by tool result_as_answer.
+    """
+    for tool_result in tool_results:
         if tool_result.get("result_as_answer", False):
             result = tool_result["result"]
     return result

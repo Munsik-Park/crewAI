@@ -34,6 +34,7 @@ from crewai.agents.parser import (
 from crewai.core.providers.human_input import (
     AsyncExecutorContext,
     ExecutorContext,
+    _Withdrawn,
     get_provider,
 )
 from crewai.events.event_bus import crewai_event_bus
@@ -3441,8 +3442,12 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
             result: Agent's final output.
             human_feedback: Optional feedback from human.
         """
+        from crewai.agent._abandonment import run_abandoned
+
         # Early return if no crew (standalone mode)
         if self.crew is None:
+            return
+        if run_abandoned():
             return
 
         agent_id = str(self.agent.id)
@@ -3458,36 +3463,47 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
             self._console.print(train_error)
             return
 
-        training_handler = CrewTrainingHandler(TRAINING_DATA_FILE)
-        training_data = training_handler.load() or {}
+        missing_iteration = False
 
-        # Initialize or retrieve agent's training data
-        agent_training_data = training_data.get(agent_id, {})
+        def update(training_data: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal missing_iteration
+            # Checked inside the store-lock hold: crew.train clears the file under
+            # the same lock once the caller has stopped waiting, so no write of
+            # abandoned work can land after that clear.
+            if run_abandoned():
+                return None
 
-        if human_feedback is not None:
-            # Save initial output and human feedback
-            agent_training_data[train_iteration] = {
-                "initial_output": result.output,
-                "human_feedback": human_feedback,
-            }
-        else:
-            # Save improved output
-            if train_iteration in agent_training_data:
+            # Initialize or retrieve agent's training data
+            agent_training_data = training_data.get(agent_id, {})
+
+            if human_feedback is not None:
+                # Save initial output and human feedback
+                agent_training_data[train_iteration] = {
+                    "initial_output": result.output,
+                    "human_feedback": human_feedback,
+                }
+            elif train_iteration in agent_training_data:
+                # Save improved output
                 agent_training_data[train_iteration]["improved_output"] = result.output
             else:
-                train_error = Text()
-                train_error.append("❌ ", style="red bold")
-                train_error.append(
-                    f"No existing training data for agent {agent_id} and iteration "
-                    f"{train_iteration}. Cannot save improved output.",
-                    style="red",
-                )
-                self._console.print(train_error)
-                return
+                missing_iteration = True
+                return None
 
-        # Update the training data and save
-        training_data[agent_id] = agent_training_data
-        training_handler.save(training_data)
+            # Update the training data and save
+            training_data[agent_id] = agent_training_data
+            return training_data
+
+        CrewTrainingHandler(TRAINING_DATA_FILE)._update_in_one_hold(update)
+
+        if missing_iteration:
+            train_error = Text()
+            train_error.append("❌ ", style="red bold")
+            train_error.append(
+                f"No existing training data for agent {agent_id} and iteration "
+                f"{train_iteration}. Cannot save improved output.",
+                style="red",
+            )
+            self._console.print(train_error)
 
     def _inject_files_from_inputs(self, inputs: dict[str, Any]) -> None:
         """Inject files into the last user message.
@@ -3559,11 +3575,20 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
         Returns:
             Final answer after feedback.
         """
+        from crewai.agent._abandonment import run_abandoned
+
         self.messages = self.state.messages
-        provider = get_provider()
-        final_answer = provider.handle_feedback(
-            formatted_answer, cast("ExecutorContext", self)
-        )
+        # Work whose caller stopped waiting asks no one: its current answer stands.
+        if run_abandoned():
+            final_answer = formatted_answer
+        else:
+            provider = get_provider()
+            try:
+                final_answer = provider.handle_feedback(
+                    formatted_answer, cast("ExecutorContext", self)
+                )
+            except _Withdrawn:
+                final_answer = formatted_answer
         self._complete_feedback(final_answer)
         return final_answer
 

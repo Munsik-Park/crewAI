@@ -48,7 +48,7 @@ The Visual Agent Builder enables:
 | **Function Calling LLM** _(optional)_   | `function_calling_llm`   | `Optional[Any]`                       | Language model for tool calling, overrides crew's LLM if specified.                                      |
 | **Max Iterations** _(optional)_         | `max_iter`               | `int`                                 | Maximum iterations before the agent must provide its best answer. Default is 20.                         |
 | **Max RPM** _(optional)_                | `max_rpm`                | `Optional[int]`                       | Maximum requests per minute to avoid rate limits.                                                        |
-| **Max Execution Time** _(optional)_     | `max_execution_time`     | `Optional[int]`                       | Maximum time (in seconds) for task execution.                                                            |
+| **Max Execution Time** _(optional)_     | `max_execution_time`     | `Optional[int]`                       | Maximum time (in seconds) for task execution. When it passes, `TimeoutError` is raised and the task's work goes on in the background; see Execution Control below. |
 | **Verbose** _(optional)_                | `verbose`                | `bool`                                | Enable detailed execution logs for debugging. Default is False.                                          |
 | **Allow Delegation** _(optional)_       | `allow_delegation`       | `bool`                                | Allow the agent to delegate tasks to other agents. Default is False.                                     |
 | **Step Callback** _(optional)_          | `step_callback`          | `Optional[Any]`                       | Function called after each agent step, overrides crew callback.                                          |
@@ -287,9 +287,24 @@ multimodal_agent = Agent(
 #### Execution Control
 
 - `max_iter`: Maximum attempts before giving best answer
-- `max_execution_time`: Timeout in seconds
+- `max_execution_time`: Timeout in seconds (see below)
 - `max_rpm`: Rate limiting for API calls
 - `max_retry_limit`: Retries on error
+
+When `max_execution_time` passes, `TimeoutError` is raised. The task's running work is not stopped: it runs on in the background to its end, and it keeps the threads it uses until then.
+
+- **What the work may still do.** Until it ends, it may still call the LLM and tools, emit events, save to memory when memory is configured, and delegate to or ask coworkers. A task or question it delegated also runs to its end, and its failed attempts are retried as usual. The work's result, including the output of a `result_as_answer` tool, is discarded.
+- **Training.** In training mode (`crew.train`), the work starts no training-data write once `TimeoutError` is raised. A write already under way at that moment finishes before crewAI next reads or clears the training file.
+- **Human input.** The work does not ask for human input once `TimeoutError` is raised:
+  - A feedback prompt of the work that is waiting or already shown through crewAI's default console input is withdrawn, and the task's current answer stands.
+  - A custom human-input provider already waiting for an answer is not interrupted.
+  - Prompts from your own hooks (`request_human_input`) are not withdrawn. They are shown one at a time with crewAI's task feedback prompts, so a later task's prompt appears only after such a prompt has been answered.
+  - If crewAI's default console prompt of the work was showing when `TimeoutError` was raised, it is withdrawn with a notice on the console, but the read it started stays pending. The next line typed at the console is discarded, whatever it was typed for. Until that line is typed, crewAI's later console prompts wait and are not shown: a task's human-input prompt (`human_input=True`, including training feedback) asked through crewAI's default console provider on a synchronous run, and a `request_human_input` hook prompt. So none of them takes a line typed for the withdrawn prompt. Every other console read started later gets only the lines after the discarded one. That includes a later custom human-input provider's console read, the prompt of the native async API (`Crew.akickoff`, `Agent.aexecute_task`), Flow's `ask()` and human-feedback prompts, and your program's own `input()`.
+  - If a custom human-input provider's console read, or a hook prompt, of the work was showing when `TimeoutError` was raised, it keeps its read. The next line typed goes to it, and the work goes on in the background with that answer.
+- **Process exit.** If the Python process exits while the work is still running, exit waits for the work's current LLM or tool call, or for an answer to a hook prompt it is showing or waiting to show. The work then stops with an error, which may be printed.
+- **Later tasks.** A later task on the same agent, or on a coworker the work delegated to, runs separately and does not wait for the work. The work's runs on coworkers do not occupy those coworkers, and their failures do not count against the coworker's `max_retry_limit` for other tasks.
+- **Async.** Through the native async API, the run is cancelled at its next `await`. A call already running in a worker thread finishes, and its result is dropped.
+- **Other interruptions.** The same applies when the caller stops waiting for another reason, such as Ctrl+C. The exception reaches the caller at once, and the work continues in the background as after a timeout.
 
 #### Code Execution
 

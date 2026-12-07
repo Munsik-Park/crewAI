@@ -3,6 +3,7 @@
 import ast
 import json
 import os
+import threading
 import time
 from functools import partial
 from hashlib import md5
@@ -1723,17 +1724,65 @@ def test_task_with_max_execution_time():
     assert result.raw == "okay"
 
 
-@pytest.mark.vcr()
-def test_task_with_max_execution_time_exceeded():
+def test_task_with_max_execution_time_exceeded(monkeypatch):
+    """Test that execution raises TimeoutError when max_execution_time is exceeded.
+
+    The timed-out work goes on after TimeoutError. Its LLM is a local stub, so the
+    work has no network path, and the test waits, with a bound, for the work to end
+    before its fixtures are finalized.
+    """
+    from crewai.llms.base_llm import BaseLLM
     from crewai.tools import tool
 
-    """Test that execution raises TimeoutError when max_execution_time is exceeded."""
+    release = threading.Event()
+    llm_calls = []
+
+    class ToolCallingLLM(BaseLLM):
+        def call(
+            self,
+            messages,
+            tools=None,
+            callbacks=None,
+            available_functions=None,
+            from_task=None,
+            from_agent=None,
+            response_model=None,
+            **kwargs,
+        ):
+            llm_calls.append(from_task)
+            return "Thought: I use the tool\nAction: what amazing tool\nAction Input: {}"
+
+        def supports_function_calling(self):
+            return False
+
+        def supports_stop_words(self):
+            return False
+
+        def get_context_window_size(self):
+            return 100_000
 
     @tool("what amazing tool", result_as_answer=True)
     def my_tool() -> str:
         "My tool"
-        time.sleep(10)
+        release.wait(30)
         return "okay"
+
+    # Counts the runs the test starts, so it can wait for the timed-out one to end.
+    runs = {"started": 0, "ended": 0}
+    runs_changed = threading.Condition()
+    execute_without_timeout = Agent._execute_without_timeout
+
+    def tracked(self, task_prompt, task):
+        with runs_changed:
+            runs["started"] += 1
+        try:
+            return execute_without_timeout(self, task_prompt, task)
+        finally:
+            with runs_changed:
+                runs["ended"] += 1
+                runs_changed.notify_all()
+
+    monkeypatch.setattr(Agent, "_execute_without_timeout", tracked)
 
     researcher = Agent(
         role="Researcher",
@@ -1745,6 +1794,7 @@ def test_task_with_max_execution_time_exceeded():
         allow_delegation=False,
         tools=[my_tool],
         max_execution_time=1,
+        llm=ToolCallingLLM(model="stub-model"),
     )
 
     task = Task(
@@ -1753,8 +1803,26 @@ def test_task_with_max_execution_time_exceeded():
         agent=researcher,
     )
 
-    with pytest.raises(TimeoutError):
-        task.execute_sync(agent=researcher)
+    # The tool stays blocked until the test releases it; a watchdog releases it
+    # well before --timeout, so no tool outlives the test.
+    watchdog = threading.Timer(10, release.set)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        with pytest.raises(TimeoutError):
+            task.execute_sync(agent=researcher)
+        assert not release.is_set(), "TimeoutError came only after the tool was released"
+    finally:
+        watchdog.cancel()
+        release.set()
+        with runs_changed:
+            work_ended = runs_changed.wait_for(
+                lambda: 0 < runs["started"] == runs["ended"], timeout=10
+            )
+    assert work_ended, (
+        "the timed-out work was not seen to end after the tool was released "
+        f"(runs: {runs}, LLM calls: {len(llm_calls)})"
+    )
 
 
 @pytest.mark.vcr()
