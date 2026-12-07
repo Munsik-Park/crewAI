@@ -51,6 +51,7 @@ from crewai.tools.agent_tools.agent_tools import AgentTools
 from crewai.utilities.constants import TRAINING_DATA_FILE
 from crewai.utilities.training_handler import CrewTrainingHandler
 from crewai_core.lock_store import set_lock_backend
+from crewai_core.printer import PRINTER
 from pydantic import BaseModel, Field
 import pytest
 
@@ -59,6 +60,8 @@ LIMIT = 1  # seconds: the smallest max_execution_time there is
 WATCHDOG_S = 8.0  # every held point is released by then, well before --timeout=60
 BOUND_S = 10.0  # bound on every wait for an event or a thread
 HOLD_S = 30.0  # the longest a held point waits by itself; the watchdog ends it first
+WORK_END_S = 5.0  # bound on a timed-out work ending by itself, before the watchdog would end it
+CONFIRM_S = 2.0  # the time a message printed at once is given to appear
 
 # The private module-level values that keep the process's abandonment sweeper. The
 # tests that stand in for a fork, or refuse the sweeper's start, set or read them;
@@ -187,6 +190,75 @@ def record_panels(monkeypatch: pytest.MonkeyPatch) -> PanelLog:
 
     monkeypatch.setattr(console, "print", recording_print)
     return log
+
+
+def _plain(value: Any) -> str:
+    """The text a printed object shows, without markup, on one line."""
+    from rich.text import Text
+
+    if isinstance(value, Text):
+        text = value.plain
+    elif isinstance(value, str):
+        try:
+            text = Text.from_markup(value).plain
+        except Exception:  # noqa: BLE001 - not markup: the string as it is
+            text = value
+    elif isinstance(value, (list, tuple)):
+        text = " ".join(_plain(getattr(item, "text", item)) for item in value)
+    else:
+        text = str(value)
+    return " ".join(text.split())
+
+
+class Screen:
+    """What crewAI printed, in order: its feedback panels ("panel"), and every other
+    thing it printed to the formatter's console or through ``PRINTER`` ("text")."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from rich.panel import Panel
+
+        self._cond = threading.Condition()
+        self.items: list[tuple[int, str, str]] = []
+        console = event_listener.formatter.console
+        real_console_print = console.print
+        real_printer_print = PRINTER.print
+
+        def console_print(*objects: Any, **kwargs: Any) -> Any:
+            for obj in objects:
+                if isinstance(obj, Panel) and "Feedback" in str(obj.title):
+                    self._add("panel", _plain(obj.title))
+                elif isinstance(obj, Panel):
+                    self._add("text", f"{_plain(obj.title or '')} {_plain(obj.renderable)}")
+                else:
+                    self._add("text", _plain(obj))
+            return real_console_print(*objects, **kwargs)
+
+        def printer_print(*args: Any, **kwargs: Any) -> Any:
+            self._add("text", _plain(kwargs.get("content", args[0] if args else "")))
+            return real_printer_print(*args, **kwargs)
+
+        monkeypatch.setattr(console, "print", console_print)
+        monkeypatch.setattr(PRINTER, "print", printer_print)
+
+    def _add(self, kind: str, text: str) -> None:
+        with self._cond:
+            self.items.append((tick(), kind, text))
+            self._cond.notify_all()
+
+    def panels(self) -> list[int]:
+        return [t for t, k, _ in self.items if k == "panel"]
+
+    def texts(self, words: str, after: int = -1) -> list[tuple[int, str]]:
+        """The texts printed after ``after`` that hold ``words``, in any case."""
+        return [(t, x) for t, k, x in self.items if k == "text" and words in x.lower() and t > after]
+
+    def wait_panels(self, count: int, timeout: float) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: len(self.panels()) >= count, timeout)
+
+    def wait_text(self, words: str, after: int, timeout: float) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: bool(self.texts(words, after)), timeout)
 
 
 class Runner:
@@ -810,44 +882,72 @@ def test_timed_out_work_result_as_answer_does_not_become_later_result(harness: H
     assert result == "own-answer-of-LATER"
 
 
-def test_withdrawn_prompt_hands_pending_read_to_later_prompt(
+WITHDRAWN_LINE = "LINE-FOR-WITHDRAWN-PANEL"
+
+
+def test_line_typed_for_withdrawn_prompt_does_not_answer_later_feedback_prompt(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """V4.4: the line read for a withdrawn prompt goes to the later run's prompt."""
+    """V4.4: the line typed for a withdrawn prompt is discarded, not given to the later run."""
     feeder = harness.feeder(monkeypatch)
-    panels = record_panels(monkeypatch)
-    agent = make_agent("solo", lambda call: final(f"{call.task}-answer-{call.index}"), LIMIT)
+    screen = Screen(monkeypatch)
+    later_answered = threading.Event()
 
+    def script(call: LLMCall) -> str:
+        if call.task == "LATER-TASK" and call.index == 0:
+            later_answered.set()
+        return final(f"{call.task}-answer-{call.index}")
+
+    agent = make_agent("solo", script, LIMIT)
     error, held = expect_timeout(
         lambda: agent.execute_task(make_task("FIRST-TASK", agent, human_input=True)),
         lambda: feeder.pending == 1,
     )
     assert_timed_out_while_held(error, held, "the work's console prompt")
+    # The withdrawn prompt does not wait for its line: the timed-out work ends while
+    # the read it left is still pending, before any line is given.
+    ended = harness.wait_idle(WORK_END_S)
+    assert ended and feeder.pending == 1 and not feeder.answered, (
+        "the timed-out work had not ended while the withdrawn read was pending "
+        f"(ended={ended}, pending={feeder.pending}, answered={len(feeder.answered)})"
+    )
 
     agent.max_execution_time = 30
     later = harness.start(
         lambda: agent.execute_task(make_task("LATER-TASK", agent, human_input=True)), "later-run"
     )
-    assert panels.wait_feedback(2), "the later run's feedback prompt was never shown"
-    assert feeder.pending == 1, "the withdrawn prompt's read is not pending any more"
+    assert later_answered.wait(BOUND_S), "the later run never reached its feedback step"
+    # Not an oracle: the time a prompt that shows at once is given to show it.
+    screen.wait_panels(2, timeout=1.0)
+    feeder.give(WITHDRAWN_LINE)
+    assert feeder.wait_calls(2), "the later run never read the console"
     feeder.give("FEEDBACK-1")
-    assert feeder.wait_calls(2), "the later run did not prompt again after its feedback round"
+    assert feeder.wait_calls(3), "the later run did not prompt again after its feedback round"
     feeder.give("")
     assert later.wait()
     assert later.error is None, later.error
+
     later_calls = llm_of(agent).calls_for("LATER-TASK")
-    assert len(later_calls) == 2
-    assert "FEEDBACK-1" in later_calls[1].text
+    assert all(WITHDRAWN_LINE not in c.text for c in later_calls), "the withdrawn prompt's line reached the later run"
+    assert len(later_calls) == 2 and "FEEDBACK-1" in later_calls[1].text
     assert len(llm_of(agent).calls_for("FIRST-TASK")) == 1, "the timed-out work called the LLM again"
-    assert len(feeder.calls) == len(feeder.given) == 2, "input() was not called once per line"
+    panels = screen.panels()
+    withdrawn_given = feeder.given[0][0]
+    notices = [(t, x) for t, x in screen.texts("withdrawn") if t < withdrawn_given]
+    assert len(panels) >= 2 and panels[1] > withdrawn_given, "the later panel was shown while the withdrawn read was pending"
+    assert notices and panels[0] < notices[0][0] < panels[1], "no withdrawal notice between the two panels"
+    assert all("press enter" not in x.lower() for _, x in notices), f"the notice asks for Enter: {notices[0][1]!r}"
+    assert len(feeder.calls) == len(feeder.given) == 3, "input() was not called once per line"
     assert feeder.max_pending == 1, "two console reads were pending at once"
 
 
 def test_line_typed_while_no_prompt_waits_is_not_given_to_a_later_prompt(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """V4.5: a line typed after the withdrawal, with no prompt waiting, reaches no run."""
+    """V4.5: a line typed after the withdrawal, with no prompt waiting, reaches no run,
+    and crewAI shows that it was discarded before any later prompt is started."""
     feeder = harness.feeder(monkeypatch)
+    screen = Screen(monkeypatch)
     agent = make_agent("solo", lambda call: final(f"{call.task}-answer-{call.index}"), LIMIT)
 
     error, held = expect_timeout(
@@ -855,9 +955,15 @@ def test_line_typed_while_no_prompt_waits_is_not_given_to_a_later_prompt(
         lambda: feeder.pending == 1,
     )
     assert_timed_out_while_held(error, held, "the work's console prompt")
+    # Precondition: the prompt was withdrawn while its read was pending, so the line
+    # given next is that withdrawn read's line.
+    assert screen.wait_text("withdrawn", -1, BOUND_S), "no withdrawal notice"
 
     feeder.give("LINE-1")
+    line_given = feeder.given[0][0]
     assert feeder.wait_answered(1)
+    screen.wait_text("discarded", line_given, CONFIRM_S)
+    later_started = tick()
     agent.max_execution_time = 30
     later = harness.start(
         lambda: agent.execute_task(make_task("LATER-TASK", agent, human_input=True)), "later-run"
@@ -868,6 +974,10 @@ def test_line_typed_while_no_prompt_waits_is_not_given_to_a_later_prompt(
     assert later.error is None, later.error
     assert later.result == "LATER-TASK-answer-0"
     assert all("LINE-1" not in c.text for c in llm_of(agent).calls_for("LATER-TASK"))
+    confirmations = screen.texts("discarded", line_given)
+    assert confirmations and confirmations[0][0] < later_started, (
+        f"no confirmation of the discard before any later prompt was started ({confirmations!r})"
+    )
 
 
 def test_timed_out_work_does_not_prompt_after_timeout(
@@ -1390,6 +1500,83 @@ def test_abandoned_hook_prompt_and_later_feedback_prompt_each_get_their_line(
     assert panels.feedback()[0][0] > approve_given, "the later run's panel was printed before the hook got its line"
 
 
+@pytest.mark.parametrize("when", ["waiting_at_timeout", "asks_after_withdrawal"])
+def test_line_typed_for_withdrawn_prompt_never_answers_hook_prompt(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """V4.18: a hook prompt (an approval gate) never gets the line typed for a withdrawn prompt."""
+    feeder = harness.feeder(monkeypatch)
+    screen = Screen(monkeypatch)
+    asking: list[int] = []
+    asked = threading.Event()
+    hook_lines: list[str] = []
+    gated_runs: list[int] = []
+
+    def hook(context: ToolCallHookContext) -> bool | None:
+        if context.tool_name != "gated_tool":
+            return None
+        asking.append(tick())
+        asked.set()
+        hook_lines.append(context.request_human_input(prompt="Run gated_tool?"))
+        return None if hook_lines[-1] == "approve" else False
+
+    register_before_tool_call_hook(hook)
+    harness.cleanups.append(lambda: unregister_before_tool_call_hook(hook))
+
+    def gated_script(call: LLMCall) -> str:
+        return act("gated_tool", n=1) if call.index == 0 else final(f"{call.task}-done")
+
+    def timed_script(call: LLMCall) -> str:
+        if call.task == "GATED-TASK":
+            return gated_script(call)
+        return final(f"{call.task}-answer-{call.index}")
+
+    gated = fn_tool("gated_tool", lambda n: gated_runs.append(n) or f"gated-out-{n}")
+    timed = make_agent("solo", timed_script, LIMIT, tools=[gated])
+
+    if when == "waiting_at_timeout":
+        other = make_agent("other", gated_script, None, tools=[gated])
+
+        def start_other() -> None:
+            if feeder.wait_calls(1):
+                other.execute_task(make_task("GATED-TASK", other), tools=[gated])
+
+        runner = harness.start(start_other, "gated-run")
+    error, held = expect_timeout(
+        lambda: timed.execute_task(make_task("FIRST-TASK", timed, human_input=True)),
+        lambda: feeder.pending == 1,
+    )
+    assert_timed_out_while_held(error, held, "the work's console prompt")
+    if when == "waiting_at_timeout":
+        assert asking, "the hook prompt was not asking when TimeoutError came"
+        feeder.give(WITHDRAWN_LINE)  # typed for the feedback panel, right after the timeout
+    else:
+        timed.max_execution_time = 30
+        runner = harness.start(
+            lambda: timed.execute_task(make_task("GATED-TASK", timed), tools=[gated]), "gated-run"
+        )
+        assert asked.wait(BOUND_S), "the later run's hook never asked"
+        # Not an oracle: the time a prompt that shows at once is given to show it.
+        screen.wait_text("run gated_tool?", -1, timeout=1.0)
+        feeder.give(WITHDRAWN_LINE)
+    assert feeder.wait_calls(2), "the hook prompt never read a line of its own"
+    feeder.give("approve")
+    assert runner.wait()
+    assert runner.error is None, runner.error
+
+    assert hook_lines == ["approve"], f"the hook prompt returned {hook_lines!r}"
+    assert gated_runs == [1]
+    withdrawn_given = feeder.given[0][0]
+    hooks = [t for t, _ in screen.texts("run gated_tool?")]
+    notices = [t for t, _ in screen.texts("withdrawn")]
+    assert hooks and hooks[0] > withdrawn_given, "the hook prompt was shown while the withdrawn read was pending"
+    assert notices and notices[0] < hooks[0], "no withdrawal notice before the hook prompt"
+    assert asking[0] < withdrawn_given, "the hook prompt had not started asking before the line was given"
+    assert len(feeder.calls) == len(feeder.given) == 2, "input() was not called once per line"
+    assert feeder.max_pending == 1, "two console reads were pending at once"
+    assert len(llm_of(timed).calls_for("FIRST-TASK")) == 1, "the timed-out work called the LLM again"
+
+
 # =========================================================================== criterion 5
 
 
@@ -1830,12 +2017,21 @@ def test_interrupted_caller_abandons_work(harness: Harness) -> None:
 
 
 @posix_signals
+@pytest.mark.parametrize("behind", ["behind_hook_prompt", "behind_withdrawn_read"])
 def test_prompt_waiting_for_its_turn_is_interruptible_and_frees_the_turn(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, behind: str
 ) -> None:
     """V7.3: a prompt waiting for the console turn can be interrupted and gives the turn up."""
     feeder = harness.feeder(monkeypatch)
     panels = record_panels(monkeypatch)
+    if behind == "behind_hook_prompt":
+        _interrupt_prompt_behind_hook_prompt(harness, feeder, panels)
+    else:
+        _interrupt_prompt_behind_withdrawn_read(harness, feeder, panels)
+
+
+def _interrupt_prompt_behind_hook_prompt(harness: Harness, feeder: Feeder, panels: PanelLog) -> None:
+    """A hook prompt holds the console turn on another thread."""
     context = ToolCallHookContext(tool_name="gated_tool", tool_input={}, tool=None)  # type: ignore[arg-type]
     hook_line: list[str] = []
     hook = harness.start(
@@ -1866,6 +2062,47 @@ def test_prompt_waiting_for_its_turn_is_interruptible_and_frees_the_turn(
     assert hook_line == ["hook-line"]
     feeder.give("after")
     assert SyncHumanInputProvider._prompt_input(None) == "after"
+
+
+def _interrupt_prompt_behind_withdrawn_read(harness: Harness, feeder: Feeder, panels: PanelLog) -> None:
+    """A timed run's feedback prompt was withdrawn while its read was pending."""
+    agent = make_agent("solo", lambda call: final(f"{call.task}-answer-{call.index}"), LIMIT)
+    timed = harness.start(
+        lambda: agent.execute_task(make_task("FIRST-TASK", agent, human_input=True)), "timed-caller"
+    )
+    assert timed.wait(), "the timed call did not end"
+    assert isinstance(timed.error, TimeoutError), timed.error
+    assert feeder.pending == 1, "the withdrawn prompt's read is not pending"
+    entering = threading.Event()
+    outcome: dict[str, Any] = {}
+    with interrupts_raise() as main_thread:
+
+        def interrupt() -> None:
+            if entering.wait(BOUND_S):
+                # Not an oracle: the time a prompt that shows at once is given to show it.
+                panels.wait_feedback(2, timeout=1.0)
+                signal.pthread_kill(main_thread, signal.SIGINT)
+
+        harness.start(interrupt, "interrupter")
+        try:
+            entering.set()
+            outcome["line"] = SyncHumanInputProvider._prompt_input(None)
+        except KeyboardInterrupt:
+            outcome["interrupted_while_withdrawn_read_pending"] = feeder.pending == 1 and len(feeder.calls) == 1
+    assert outcome.get("interrupted_while_withdrawn_read_pending") is True, outcome
+    assert len(panels.feedback()) == 1, "the waiting prompt printed its panel"
+
+    feeder.give(WITHDRAWN_LINE)
+    assert feeder.wait_answered(1)
+    # On a thread of its own, so that a prompt that never gets the turn fails at the bound.
+    following = harness.start(lambda: SyncHumanInputProvider._prompt_input(None), "following-prompt")
+    assert feeder.wait_calls(2), "no prompt read the console after the withdrawn read got its line"
+    feeder.give("after")
+    assert following.wait(), "the following prompt did not return"
+    assert following.error is None, following.error
+    assert following.result == "after"
+    assert len(panels.feedback()) == 2, "the following prompt did not show its panel"
+    assert feeder.max_pending == 1, "two console reads were pending at once"
 
 
 @pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="POSIX only")
