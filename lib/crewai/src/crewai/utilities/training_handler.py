@@ -1,5 +1,9 @@
+from collections.abc import Callable
 import os
+import pickle
 from typing import Any
+
+from crewai_core.lock_store import lock as store_lock
 
 from crewai.utilities.file_handler import PickleHandler
 
@@ -34,3 +38,29 @@ class CrewTrainingHandler(PickleHandler):
         """Clear the training data by removing the file or resetting its contents."""
         if os.path.exists(self.file_path):
             self.save({})
+
+    def _update_in_one_hold(
+        self, update: Callable[[dict[str, Any]], dict[str, Any] | None]
+    ) -> None:
+        """Load, change and save the file within one hold of its store lock.
+
+        ``update`` gets the loaded data and returns the data to save, or ``None``
+        to leave the file as it is. Inside the hold the file is read and written
+        directly: taking the store lock again on the same thread would wait for
+        this hold itself.
+
+        Args:
+            update: Called once with the loaded data, while the lock is held.
+        """
+        with store_lock(f"file:{os.path.realpath(self.file_path)}"):
+            data: Any = {}
+            if os.path.exists(self.file_path):
+                try:
+                    with open(self.file_path, "rb") as file:
+                        data = pickle.load(file)  # noqa: S301
+                except (FileNotFoundError, EOFError):
+                    data = {}
+            changed = update(data or {})
+            if changed is not None:
+                with open(self.file_path, "wb") as file:
+                    pickle.dump(obj=changed, file=file)

@@ -39,6 +39,7 @@ from pydantic import (
 from pydantic.functional_serializers import PlainSerializer
 from typing_extensions import Self, TypeIs
 
+from crewai.agent import _abandonment
 from crewai.agent.planning_config import PlanningConfig
 from crewai.agent.spreadsheet_inputs import (
     SpreadsheetInputs,
@@ -58,6 +59,7 @@ from crewai.agent.utils import (
     handle_knowledge_retrieval,
     prepare_tools,
     process_tool_results,
+    result_from_tool_results,
     save_last_messages,
     validate_max_execution_time,
 )
@@ -68,6 +70,7 @@ from crewai.agents.agent_builder.base_agent import (
 )
 from crewai.agents.agent_executor import AgentExecutor
 from crewai.agents.cache.cache_handler import CacheHandler
+from crewai.agents.tools_handler import ToolsHandler
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.agent_events import (
     AgentExecutionCompletedEvent,
@@ -259,6 +262,9 @@ class Agent(BaseAgent):
     model_config = ConfigDict()
 
     _times_executed: int = PrivateAttr(default=0)
+    # Failures of runs whose caller stopped waiting; they are never charged to
+    # _times_executed, but count with it towards max_retry_limit for such runs.
+    _abandoned_failures: int = PrivateAttr(default=0)
     # The construction-time ``llm_overlay`` read happened; see post_init_setup.
     _overlay_read: bool = PrivateAttr(default=False)
     # The llm the agent was declared with, resolved before any overlay read: what
@@ -723,10 +729,14 @@ class Agent(BaseAgent):
         """
         get_env_context()
 
-        self.reset_tool_failures()
+        # A run made by abandoned work leaves the agent's own state to later runs.
+        region = _abandonment.current_region()
+        with _abandonment.section(region):
+            if region is None or not region.abandoned():
+                self.reset_tool_failures()
 
-        if self.tools_handler:
-            self.tools_handler.last_used_tool = None
+                if self.tools_handler:
+                    self.tools_handler.last_used_tool = None
 
         task_prompt = task.prompt()
         task_prompt = build_task_prompt_with_schema(task, task_prompt)
@@ -881,7 +891,13 @@ class Agent(BaseAgent):
         if self.max_rpm and self._rpm_controller:
             self._rpm_controller.stop_rpm_counter()
 
-        result = process_tool_results(self, result)
+        run = _abandonment.current_run(self)
+        if run is None:
+            result = process_tool_results(self, result)
+        else:
+            result = result_from_tool_results(
+                [*self.tools_results, *run.record], result
+            )
 
         output_for_event = result
         if (
@@ -900,7 +916,14 @@ class Agent(BaseAgent):
             ),
         )
 
-        save_last_messages(self)
+        # Abandoned work's results and messages never reach the agent.
+        region = _abandonment.current_region()
+        with _abandonment.section(region):
+            if region is None or not region.abandoned():
+                if run is not None:
+                    self.tools_results.extend(run.record)
+                    run.record.clear()
+                save_last_messages(self)
         self._cleanup_mcp_clients()
 
         return result
@@ -915,7 +938,9 @@ class Agent(BaseAgent):
         Raises:
             Exception: If the error is from litellm, a passthrough, or retries are exhausted.
         """
+        run = _abandonment.current_run(self)
         if isinstance(e, _passthrough_exceptions):
+            _abandonment.merge_record(self, run)
             raise
         # A retry re-enters execute_task, which opens a new agent_execution_started
         # scope, so every failed attempt has to close its own.
@@ -928,9 +953,21 @@ class Agent(BaseAgent):
             ),
         )
         if e.__class__.__module__.startswith("litellm"):
+            _abandonment.merge_record(self, run)
             raise e
-        self._times_executed += 1
-        if self._times_executed > self.max_retry_limit:
+        region = _abandonment.current_region()
+        with _abandonment.section(region):
+            if region is not None and region.abandoned():
+                attempts = self._times_executed + self._abandoned_failures + 1
+                if attempts <= self.max_retry_limit:
+                    self._abandoned_failures += 1
+            else:
+                if run is not None:
+                    self.tools_results.extend(run.record)
+                    run.record.clear()
+                self._times_executed += 1
+                attempts = self._times_executed
+        if attempts > self.max_retry_limit:
             raise e
 
     def _handle_execution_error(
@@ -952,6 +989,9 @@ class Agent(BaseAgent):
             Result from retried execution.
         """
         self._check_execution_error(e, task)
+        run = _abandonment.current_run(self)
+        if run is not None:
+            run.retry_pending = True
         return self.execute_task(task, context, tools)
 
     async def _handle_execution_error_async(
@@ -1017,14 +1057,21 @@ class Agent(BaseAgent):
             Output of the agent
 
         Raises:
-            TimeoutError: If execution exceeds the maximum execution time.
+            TimeoutError: If execution exceeds the maximum execution time. The
+                task's work is not stopped: it goes on in the background.
             ValueError: If the max execution time is not a positive integer.
             RuntimeError: If the agent execution fails for other reasons.
         """
         spreadsheets = read_spreadsheet_inputs(task_input_text(task))
         scope = enter_spreadsheet_scope(spreadsheets)
         try:
-            return self._execute_task(task, context, tools, spreadsheets)
+            if (
+                self.max_execution_time is None
+                and _abandonment.current_region() is None
+            ):
+                return self._execute_task(task, context, tools, spreadsheets)
+            with _abandonment.opened_run(self):
+                return self._execute_task(task, context, tools, spreadsheets)
         finally:
             exit_spreadsheet_scope(scope)
 
@@ -1099,33 +1146,49 @@ class Agent(BaseAgent):
             The output of the agent.
 
         Raises:
-            TimeoutError: If execution exceeds the timeout.
+            TimeoutError: If execution exceeds the timeout. The task's work is
+                not stopped: it goes on in the background, abandoned.
             RuntimeError: If execution fails for other reasons.
         """
+        run = _abandonment.current_run(self)
+        captured = (
+            run.executor
+            if run is not None and run.executor is not None
+            else self.agent_executor
+        )
+        region = _abandonment.Region(_abandonment.current_region())
         ctx = contextvars.copy_context()
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(
+        # The pool is never joined: once the caller stops waiting, the work runs
+        # on in the background.
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(
                 ctx.run,
+                _abandonment.run_in_region,
+                region,
                 self._execute_without_timeout,
                 task_prompt=task_prompt,
                 task=task,
             )
-
             try:
                 return future.result(timeout=timeout)
-            except concurrent.futures.TimeoutError as e:
-                future.cancel()
-                raise TimeoutError(
-                    f"Task '{task.description}' execution timed out after {timeout} seconds. Consider increasing max_execution_time or optimizing the task."
-                ) from e
-            except _passthrough_exceptions:
-                # Wrapping a deliberate stop in RuntimeError would hide it from
-                # _check_execution_error and trigger the retry loop instead.
-                future.cancel()
+            except BaseException:
+                later = _abandonment.abandon_unless_done(future, region, self, captured)
+                if later is not None:
+                    raise later  # noqa: B904 - its context is the first exception
                 raise
-            except Exception as e:
-                future.cancel()
-                raise RuntimeError(f"Task execution failed: {e!s}") from e
+        except concurrent.futures.TimeoutError as e:
+            raise TimeoutError(
+                f"Task '{task.description}' execution timed out after {timeout} seconds. Consider increasing max_execution_time or optimizing the task."
+            ) from e
+        except _passthrough_exceptions:
+            # Wrapping a deliberate stop in RuntimeError would hide it from
+            # _check_execution_error and trigger the retry loop instead.
+            raise
+        except Exception as e:
+            raise RuntimeError(f"Task execution failed: {e!s}") from e
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def _execute_without_timeout(self, task_prompt: str, task: Task) -> Any:
         """Execute a task without a timeout.
@@ -1137,14 +1200,20 @@ class Agent(BaseAgent):
         Returns:
             The output of the agent.
         """
-        if not self.agent_executor:
+        run = _abandonment.current_run(self)
+        executor: AgentExecutor | None = (
+            run.executor
+            if run is not None and run.executor is not None
+            else self.agent_executor
+        )
+        if not executor:
             raise RuntimeError("Agent executor is not initialized.")
 
-        invoke_result = self.agent_executor.invoke(
+        invoke_result = executor.invoke(
             {
                 "input": task_prompt,
-                "tool_names": self.agent_executor.tools_names,
-                "tools": self.agent_executor.tools_description,
+                "tool_names": executor.tools_names,
+                "tools": executor.tools_description,
                 "ask_for_human_input": task.human_input,
             }
         )
@@ -1344,6 +1413,21 @@ class Agent(BaseAgent):
 
         prompt, stop_words, rpm_limit_fn = self._build_execution_prompt(raw_tools)
 
+        run = _abandonment.current_run(self)
+        region = _abandonment.current_region() if run is not None else None
+        if region is not None and run is not None:
+            self._install_or_detach_executor(
+                run,
+                region,
+                task,
+                parsed_tools,
+                raw_tools,
+                prompt,
+                stop_words,
+                rpm_limit_fn,
+            )
+            return
+
         if self.agent_executor is not None:
             self._update_executor_parameters(
                 task=task,
@@ -1358,32 +1442,132 @@ class Agent(BaseAgent):
                 raise RuntimeError(
                     "LLM must be resolved before creating agent executor."
                 )
-            self.agent_executor = self.executor_class(
-                llm=self.llm,
-                task=task,
-                agent=self,
-                crew=self.crew,
-                tools=parsed_tools,
-                prompt=prompt,
-                original_tools=raw_tools,
-                stop_words=stop_words,
-                max_iter=self.max_iter,
-                tools_handler=self.tools_handler,
-                tools_names=get_tool_names(parsed_tools),
-                tools_description=render_text_description_and_args(parsed_tools),
-                step_callback=self.step_callback,
-                function_calling_llm=self.function_calling_llm,
-                respect_context_window=self.respect_context_window,
-                request_within_rpm_limit=rpm_limit_fn,
-                callbacks=[TokenCalcHandler(self._token_process)],
-                response_model=(
-                    task.response_model or task.output_pydantic or task.output_json
-                )
-                if task
-                else None,
+            self.agent_executor = self._build_executor(
+                task,
+                parsed_tools,
+                raw_tools,
+                prompt,
+                stop_words,
+                rpm_limit_fn,
+                self.tools_handler,
             )
-            if isinstance(self.agent_executor, AgentExecutor):
-                self.agent_executor.use_better_compaction = self.use_better_compaction
+        if run is not None:
+            run.executor = self.agent_executor
+
+    def _build_executor(
+        self,
+        task: Task | None,
+        tools: list[CrewStructuredTool],
+        raw_tools: list[BaseTool],
+        prompt: SystemPromptResult | StandardPromptResult,
+        stop_words: list[str],
+        rpm_limit_fn: Callable | None,  # type: ignore[type-arg]
+        tools_handler: ToolsHandler | None,
+    ) -> AgentExecutor:
+        """Construct a new executor for these inputs without installing it."""
+        executor = self.executor_class(
+            llm=self.llm,
+            task=task,
+            agent=self,
+            crew=self.crew,
+            tools=tools,
+            prompt=prompt,
+            original_tools=raw_tools,
+            stop_words=stop_words,
+            max_iter=self.max_iter,
+            tools_handler=tools_handler,
+            tools_names=get_tool_names(tools),
+            tools_description=render_text_description_and_args(tools),
+            step_callback=self.step_callback,
+            function_calling_llm=self.function_calling_llm,
+            respect_context_window=self.respect_context_window,
+            request_within_rpm_limit=rpm_limit_fn,
+            callbacks=[TokenCalcHandler(self._token_process)],
+            response_model=(
+                task.response_model or task.output_pydantic or task.output_json
+            )
+            if task
+            else None,
+        )
+        if isinstance(executor, AgentExecutor):
+            executor.use_better_compaction = self.use_better_compaction
+        return executor
+
+    def _install_or_detach_executor(
+        self,
+        run: _abandonment.Run,
+        region: _abandonment.Region,
+        task: Task | None,
+        tools: list[CrewStructuredTool],
+        raw_tools: list[BaseTool],
+        prompt: SystemPromptResult | StandardPromptResult,
+        stop_words: list[str],
+        rpm_limit_fn: Callable | None,  # type: ignore[type-arg]
+    ) -> None:
+        """Install the run's executor on the agent, or build a private one.
+
+        A run whose work was abandoned before this point gets an executor of its
+        own that is never installed, with a tools handler of its own sharing the
+        agent's cache. Any other run installs its executor on the agent and is
+        registered with its regions, so that their sweep can drop it.
+        Building happens outside the tree lock; the check, the install and the
+        registration happen together under it.
+        """
+        if not isinstance(self.llm, BaseLLM):
+            raise RuntimeError("LLM must be resolved before creating agent executor.")
+        llm = self.llm
+        tools_names = get_tool_names(tools)
+        tools_description = render_text_description_and_args(tools)
+        built: AgentExecutor | None = None
+        while True:
+            built = (
+                self._build_executor(
+                    task,
+                    tools,
+                    raw_tools,
+                    prompt,
+                    stop_words,
+                    rpm_limit_fn,
+                    self.tools_handler,
+                )
+                if self.agent_executor is None
+                else None
+            )
+            with region.lock:
+                if region.abandoned():
+                    break
+                executor = self.agent_executor
+                if executor is None:
+                    if built is None:
+                        continue
+                    built.tools_handler = self.tools_handler
+                    self.agent_executor = executor = built
+                else:
+                    self._assign_executor_parameters(
+                        executor,
+                        llm,
+                        task,
+                        tools,
+                        raw_tools,
+                        prompt,
+                        stop_words,
+                        rpm_limit_fn,
+                        tools_names,
+                        tools_description,
+                    )
+                region.register(self, executor)
+                run.executor = executor
+                return
+        handler = ToolsHandler(
+            cache=self.tools_handler.cache if self.tools_handler else None
+        )
+        if built is None:
+            built = self._build_executor(
+                task, tools, raw_tools, prompt, stop_words, rpm_limit_fn, handler
+            )
+        else:
+            built.tools_handler = handler
+        run.executor = built
 
     def _update_executor_parameters(
         self,
@@ -1411,25 +1595,52 @@ class Agent(BaseAgent):
                 "LLM must be resolved before updating agent executor parameters."
             )
 
+        self._assign_executor_parameters(
+            self.agent_executor,
+            self.llm,
+            task,
+            tools,
+            raw_tools,
+            prompt,
+            stop_words,
+            rpm_limit_fn,
+            get_tool_names(tools),
+            render_text_description_and_args(tools),
+        )
+
+    def _assign_executor_parameters(
+        self,
+        executor: AgentExecutor,
+        llm: BaseLLM,
+        task: Task | None,
+        tools: list[CrewStructuredTool],
+        raw_tools: list[BaseTool],
+        prompt: SystemPromptResult | StandardPromptResult,
+        stop_words: list[str],
+        rpm_limit_fn: Callable | None,  # type: ignore[type-arg]
+        tools_names: str,
+        tools_description: str,
+    ) -> None:
+        """Point an existing executor at these inputs; assignments only."""
         if task is not None:
-            self.agent_executor.task = task
-        self.agent_executor.llm = self.llm
-        self.agent_executor.tools = tools
-        self.agent_executor.original_tools = raw_tools
-        self.agent_executor.prompt = prompt
-        self.agent_executor.stop_words = stop_words
-        self.agent_executor.tools_names = get_tool_names(tools)
-        self.agent_executor.tools_description = render_text_description_and_args(tools)
-        self.agent_executor.response_model = (
+            executor.task = task
+        executor.llm = llm
+        executor.tools = tools
+        executor.original_tools = raw_tools
+        executor.prompt = prompt
+        executor.stop_words = stop_words
+        executor.tools_names = tools_names
+        executor.tools_description = tools_description
+        executor.response_model = (
             (task.response_model or task.output_pydantic or task.output_json)
             if task
             else None
         )
 
-        self.agent_executor.tools_handler = self.tools_handler
-        self.agent_executor.request_within_rpm_limit = rpm_limit_fn
-        if isinstance(self.agent_executor, AgentExecutor):
-            self.agent_executor.use_better_compaction = self.use_better_compaction
+        executor.tools_handler = self.tools_handler
+        executor.request_within_rpm_limit = rpm_limit_fn
+        if isinstance(executor, AgentExecutor):
+            executor.use_better_compaction = self.use_better_compaction
 
     def get_delegation_tools(self, agents: Sequence[BaseAgent]) -> list[BaseTool]:
         agent_tools = AgentTools(agents=agents)

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from crewai_core.printer import PRINTER
 
+from crewai.core.providers.human_input import _console_prompt
 from crewai.events.event_listener import event_listener
 from crewai.hooks.dispatch import (
     HookAborted,
@@ -124,6 +125,10 @@ class LLMCallHookContext:
         waits for their input, and then resumes live updates. This is useful for
         approval gates, debugging, or getting human feedback during execution.
 
+        crewAI's console prompts are shown one at a time: while another one is
+        showing (a task's human-input prompt or another hook's), this prompt
+        waits for its turn and is shown once that prompt has been answered.
+
         Args:
             prompt: Custom message to display to the user
             default_message: Message shown after the prompt
@@ -142,19 +147,25 @@ class LLMCallHookContext:
             ...             print("LLM call skipped by user")
         """
 
-        event_listener.formatter.pause_live_updates()
+        paused = False
 
-        try:
+        def show() -> None:
+            nonlocal paused
+            event_listener.formatter.pause_live_updates()
+            paused = True
             PRINTER.print(content=f"\n{prompt}", color="bold_yellow")
             PRINTER.print(content=default_message, color="cyan")
-            response = input().strip()
+
+        try:
+            response = _console_prompt(show, withdrawable=False).strip()
 
             if response:
                 PRINTER.print(content="\nProcessing your input...", color="cyan")
 
             return response
         finally:
-            event_listener.formatter.resume_live_updates()
+            if paused:
+                event_listener.formatter.resume_live_updates()
 
 
 # The legacy registries are aliased to the generic dispatcher's global hook

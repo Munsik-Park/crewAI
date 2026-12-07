@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 import sys
+import threading
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 
@@ -54,6 +57,123 @@ class AsyncExecutorContext(ExecutorContext, Protocol):
     async def _ainvoke_loop(self) -> AgentFinish:
         """Invoke the agent loop asynchronously and return the result."""
         ...
+
+
+class _Withdrawn(Exception):  # noqa: N818 - an outcome, not an error
+    """A feedback prompt of work whose caller stopped waiting was withdrawn."""
+
+
+def _in_region() -> bool:
+    from crewai.agent import _abandonment
+
+    return _abandonment.current_region() is not None
+
+
+def _run_abandoned() -> bool:
+    from crewai.agent import _abandonment
+
+    return _abandonment.run_abandoned()
+
+
+_SLICE = 0.1
+
+
+class _SharedRead:
+    """One ``input()`` call on a daemon thread, for whichever prompt holds the turn."""
+
+    __slots__ = ("done", "error", "line")
+
+    def __init__(self) -> None:
+        self.done = False
+        self.line: str | None = None
+        self.error: BaseException | None = None
+
+
+class _ConsoleTurn:
+    """crewAI's sync console prompts take the console one at a time, in arrival order."""
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.waiting: deque[object] = deque()
+        self.holder: object | None = None
+        self.shared: _SharedRead | None = None
+
+    def _start_shared_read(self) -> _SharedRead:
+        read = _SharedRead()
+
+        def reader() -> None:
+            line: str | None = None
+            error: BaseException | None = None
+            try:
+                line = input()
+            except BaseException as e:  # handed to the prompt that holds the turn
+                error = e
+            with self.cond:
+                if self.holder is None:
+                    # No prompt waits for it: the line is discarded.
+                    self.shared = None
+                else:
+                    read.line, read.error, read.done = line, error, True
+                self.cond.notify_all()
+
+        self.shared = read
+        threading.Thread(target=reader, name="crewai-console-read", daemon=True).start()
+        return read
+
+    def prompt(self, show: Callable[[], None], withdrawable: bool) -> str:
+        """Show a prompt on its turn and return the line typed for it.
+
+        A withdrawable prompt raises ``_Withdrawn`` once its run is abandoned,
+        whether it is still waiting for its turn or already reading; a read it
+        started stays pending for the next prompt. Every wait is made in short
+        slices, so a pending ``KeyboardInterrupt`` is raised in the waiting thread.
+        """
+        me = object()
+        with self.cond:
+            self.waiting.append(me)
+            try:
+                while self.holder is not None or self.waiting[0] is not me:
+                    if withdrawable and _run_abandoned():
+                        raise _Withdrawn
+                    self.cond.wait(_SLICE)
+            except BaseException:
+                self.waiting.remove(me)
+                self.cond.notify_all()
+                raise
+            self.waiting.popleft()
+            self.holder = me
+        try:
+            if withdrawable and _run_abandoned():
+                raise _Withdrawn
+            show()
+            with self.cond:
+                direct = self.shared is None and not withdrawable
+                if not direct and self.shared is None:
+                    self._start_shared_read()
+            if direct:
+                return input()
+            with self.cond:
+                while True:
+                    read = self.shared
+                    if read is not None and read.done:
+                        self.shared = None
+                        if read.error is not None:
+                            raise read.error
+                        return read.line or ""
+                    if withdrawable and _run_abandoned():
+                        raise _Withdrawn
+                    self.cond.wait(_SLICE)
+        finally:
+            with self.cond:
+                self.holder = None
+                self.cond.notify_all()
+
+
+_console_turn = _ConsoleTurn()
+
+
+def _console_prompt(show: Callable[[], None], withdrawable: bool) -> str:
+    return _console_turn.prompt(show, withdrawable)
 
 
 @runtime_checkable
@@ -179,7 +299,10 @@ class SyncHumanInputProvider(HumanInputProvider):
         Returns:
             The final answer after feedback processing.
         """
-        feedback = self._prompt_input(context.crew)
+        try:
+            feedback = self._prompt_input(context.crew)
+        except _Withdrawn:
+            return formatted_answer
 
         if context._is_training_mode():
             return self._handle_training_feedback(formatted_answer, feedback, context)
@@ -259,7 +382,10 @@ class SyncHumanInputProvider(HumanInputProvider):
             else:
                 context.messages.append(context._format_feedback_message(feedback))
                 answer = context._invoke_loop()
-                feedback = self._prompt_input(context.crew)
+                try:
+                    feedback = self._prompt_input(context.crew)
+                except _Withdrawn:
+                    return answer
 
         return answer
 
@@ -319,6 +445,10 @@ class SyncHumanInputProvider(HumanInputProvider):
     def _prompt_input(crew: Crew | None) -> str:
         """Show rich panel and prompt for input.
 
+        The prompt is shown only when no other crewAI console prompt is showing.
+        Inside a run with ``max_execution_time`` it is withdrawn once the caller
+        stops waiting for that run.
+
         Args:
             crew: The crew instance for context.
 
@@ -331,25 +461,28 @@ class SyncHumanInputProvider(HumanInputProvider):
         from crewai.events.event_listener import event_listener
 
         formatter = event_listener.formatter
-        formatter.pause_live_updates()
+        if crew and getattr(crew, "_train", False):
+            prompt_text = (
+                "TRAINING MODE: Provide feedback to improve the agent's performance.\n\n"
+                "This will be used to train better versions of the agent.\n"
+                "Please provide detailed feedback about the result quality and reasoning process."
+            )
+            title = "🎓 Training Feedback Required"
+        else:
+            prompt_text = (
+                "Provide feedback on the Final Result above.\n\n"
+                "• If you are happy with the result, simply hit Enter without typing anything.\n"
+                "• Otherwise, provide specific improvement requests.\n"
+                "• You can provide multiple rounds of feedback until satisfied."
+            )
+            title = "💬 Human Feedback Required"
 
-        try:
-            if crew and getattr(crew, "_train", False):
-                prompt_text = (
-                    "TRAINING MODE: Provide feedback to improve the agent's performance.\n\n"
-                    "This will be used to train better versions of the agent.\n"
-                    "Please provide detailed feedback about the result quality and reasoning process."
-                )
-                title = "🎓 Training Feedback Required"
-            else:
-                prompt_text = (
-                    "Provide feedback on the Final Result above.\n\n"
-                    "• If you are happy with the result, simply hit Enter without typing anything.\n"
-                    "• Otherwise, provide specific improvement requests.\n"
-                    "• You can provide multiple rounds of feedback until satisfied."
-                )
-                title = "💬 Human Feedback Required"
+        paused = False
 
+        def show() -> None:
+            nonlocal paused
+            formatter.pause_live_updates()
+            paused = True
             content = Text()
             content.append(prompt_text, style="yellow")
 
@@ -361,12 +494,14 @@ class SyncHumanInputProvider(HumanInputProvider):
             )
             formatter.console.print(prompt_panel)
 
-            response = input()
+        try:
+            response = _console_prompt(show, withdrawable=_in_region())
             if response.strip() != "":
                 formatter.console.print("\n[cyan]Processing your feedback...[/cyan]")
             return response
         finally:
-            formatter.resume_live_updates()
+            if paused:
+                formatter.resume_live_updates()
 
     @staticmethod
     async def _prompt_input_async(crew: Crew | None) -> str:
