@@ -22,7 +22,7 @@ A construção de uma equipe CrewAI eficiente depende da capacidade de adaptar d
 | **Verbose** *(Opcional)*        | Ativa registros detalhados para depuração e otimização, fornecendo insights sobre os processos de execução.                                             |
 | **Allow Delegation** *(Opcional)* | Controla a delegação de tarefas para outros agentes, padrão é `False`.                                                                                |
 | **Max Iter** *(Opcional)*       | Limita o número máximo de iterações (`max_iter`) para uma tarefa, prevenindo loops infinitos, com valor padrão de 25.                                 |
-| **Max Execution Time** *(Opcional)* | Define o tempo máximo permitido para que o agente complete uma tarefa.                                                                           |
+| **Max Execution Time** *(Opcional)* | Define o tempo máximo permitido para que o agente complete uma tarefa. Quando ele passa, `TimeoutError` é lançado e a execução da tarefa continua em segundo plano; veja [Controle de Execução](/pt-BR/concepts/agents#controle-de-execução).                                                                           |
 | **System Template** *(Opcional)*   | Define o formato do sistema para o agente.                                                                                                       |
 | **Prompt Template** *(Opcional)*   | Define o formato do prompt para o agente.                                                                                                        |
 | **Response Template** *(Opcional)* | Define o formato da resposta para o agente.                                                                                                      |
