@@ -876,3 +876,4 @@ memory.reset(scope="/project/old")  # 해당 하위 트리만
 | `complex_query_threshold` | `0.7` | 복잡한 쿼리의 경우 이 신뢰도 미만에서 더 깊이 탐색. |
 | `exploration_budget` | `1` | 딥 recall 중 LLM 기반 탐색 라운드 수. |
 | `query_analysis_threshold` | `200` | 이 길이(문자 수)보다 짧은 쿼리는 딥 recall 중 LLM 분석을 건너뜀. |
+| `recall_oversample_factor` | `2` | recall 시 초과 조회 배수. `depth="deep"`에서는 각 스토리지 검색(첫 검색과 탐색 라운드 후의 각 검색)이 후보를 `limit` × 이 값만큼 요청하고, 이후 점수 계산이 결과를 `limit`개로 줄입니다. `MemorySlice`는 각 scope에 `limit` × 이 값을 요청하므로 스토리지 검색은 `depth="shallow"`에서 `limit` × 이 값, `depth="deep"`에서 `limit` × 이 값²을 요청합니다. `Memory` 또는 scope에 대한 `depth="shallow"` recall은 `limit`을 요청합니다. 최소값 `1`. |
