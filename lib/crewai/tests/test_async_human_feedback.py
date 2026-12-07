@@ -8,6 +8,7 @@ This module tests the async/non-blocking human feedback flow, including:
 - Flow.from_pending() and Flow.resume()
 - SQLite persistence with pending feedback
 - Dispatch of a routed review's own completion on resume
+- Listener progress saved with a pause and restored by Flow.from_pending()
 """
 
 from __future__ import annotations
@@ -2742,6 +2743,114 @@ class TestPauseSnapshotMatchesSavedState:
         )
 
 
+class _ContextKeepingProvider(_ScriptedProvider):
+    """Pauses every review, as `_ScriptedProvider` without replies, and keeps the
+    context each request was given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.contexts: list[PendingFeedbackContext] = []
+
+    def request_feedback(self, context: PendingFeedbackContext, flow: Flow) -> str:
+        self.contexts.append(context)
+        return super().request_feedback(context, flow)
+
+
+def _progress_saved_at(site: str, db_path: str, *, tamper: bool) -> Any:
+    """Pause at `r1` (kickoff site) or at `r2` while `r1` is resumed (resume site)
+    and return the execution progress stored with that pause. With `tamper`, a
+    FlowPausedEvent handler empties or replaces the pending context's progress."""
+    provider = _ContextKeepingProvider()
+
+    class TwoReviewFlow(Flow):
+        @start()
+        def seed(self) -> str:
+            return "seed-out"
+
+        # A routed review is a router, and routers on a trigger run before its
+        # plain listeners: with `step` between them, `join_seed_ok` has seen
+        # `seed` when `r1` pauses.
+        @listen(seed)
+        def step(self) -> str:
+            return "step-out"
+
+        @listen(step)
+        @_review(provider, "approved", "rejected")
+        def r1(self) -> str:
+            return "r1-out"
+
+        @listen(r1)
+        def prep(self) -> str:
+            return "prep-out"
+
+        @listen("approved")
+        @_review(provider, "ok", "no")
+        def r2(self) -> str:
+            return "r2-out"
+
+        @listen(and_(seed, "ok"))
+        def join_seed_ok(self) -> str:
+            return "join-seed-ok-out"
+
+        @listen(and_(prep, "ok"))
+        def join_prep_ok(self) -> str:
+            return "join-prep-ok-out"
+
+    paused_method = "r1" if site == "kickoff" else "r2"
+    tampered: list[str] = []
+
+    def on_paused(source: Any, event: FlowPausedEvent) -> None:
+        if not tamper or event.method_name != paused_method:
+            return
+        context = provider.contexts[-1]
+        if site == "resume":
+            assert source.pending_feedback is context
+        progress = context.execution_progress
+        if progress is not None:
+            progress["pending_events"].clear()
+            progress["completed_methods"].clear()
+            tampered.append("emptied")
+        else:
+            context.execution_progress = {
+                "pending_events": {},
+                "fired_or_listeners": [],
+                "completed_methods": [],
+            }
+            tampered.append("replaced")
+
+    persistence = SQLiteFlowPersistence(db_path)
+    with crewai_event_bus.scoped_handlers():
+        crewai_event_bus.on(FlowPausedEvent)(on_paused)
+        pending = TwoReviewFlow(persistence=persistence).kickoff()
+        assert isinstance(pending, HumanFeedbackPending)
+        assert pending.context.method_name == "r1"
+        if site == "resume":
+            flow = TwoReviewFlow.from_pending(pending.context.flow_id, persistence)
+            with patch.object(flow, "_collapse_to_outcome", return_value="approved"):
+                pending = flow.resume("approved")
+            assert isinstance(pending, HumanFeedbackPending)
+            assert pending.context.method_name == "r2"
+
+    assert bool(tampered) == tamper
+    loaded = persistence.load_pending_feedback(pending.context.flow_id)
+    assert loaded is not None
+    return loaded[1].execution_progress
+
+
+@pytest.mark.parametrize("site", ["kickoff", "resume"])
+def test_paused_event_handler_cannot_change_the_saved_progress(
+    site: str, tmp_path: Any
+) -> None:
+    """What a FlowPausedEvent handler does to the pending context's progress
+    does not reach the progress saved with the pause."""
+    reference = _progress_saved_at(site, str(tmp_path / "ref.db"), tamper=False)
+    tampered = _progress_saved_at(site, str(tmp_path / "tampered.db"), tamper=True)
+
+    assert reference is not None
+    assert reference["pending_events"] and reference["completed_methods"], reference
+    assert tampered == reference
+
+
 def test_router_text_is_not_stored_in_the_pending_record(tmp_path: Any) -> None:
     """A listener keeps only names its own condition names: no router text."""
     text = "free text a router returned 4242"
@@ -2777,3 +2886,87 @@ def test_router_text_is_not_stored_in_the_pending_record(tmp_path: Any) -> None:
         ).fetchone()
 
     assert text not in context_json
+
+
+def _unrouted_review_flow(
+    provider: Any, trace: _Trace, or_am_done: threading.Event
+) -> type[Flow]:
+    """`m` is a review without `emit`, listening to the start `a`; `join_am` and
+    `or_am` wait on both."""
+
+    class UnroutedReviewFlow(Flow):
+        @start()
+        def a(self) -> str:
+            trace.run("a")
+            return "a-out"
+
+        @listen(a)
+        @human_feedback(message="Review:", provider=provider)
+        def m(self) -> str:
+            trace.run("m")
+            return "m-out"
+
+        @listen(and_(a, m))
+        def join_am(self) -> None:
+            trace.run("join_am")
+
+        @listen(or_(a, m))
+        def or_am(self) -> None:
+            trace.run("or_am")
+            or_am_done.set()
+
+    return UnroutedReviewFlow
+
+
+class _AfterOrProvider:
+    """Answers or pauses the review only once `or_am`, which fires on `a` with
+    `m`, has run."""
+
+    def __init__(self, reply: str | None, or_am_done: threading.Event) -> None:
+        self._reply = reply
+        self._or_am_done = or_am_done
+
+    def request_feedback(self, context: PendingFeedbackContext, flow: Flow) -> str:
+        if not self._or_am_done.wait(_WAIT_SECONDS):
+            raise AssertionError("or_am did not run while the review was requested")
+        if self._reply is not None:
+            return self._reply
+        raise HumanFeedbackPending(context=context)
+
+
+def _unrouted_review_runs(db_path: str) -> tuple[_Phase, _Phase, _Phase]:
+    """The flow answered without pausing, then paused, restored and resumed."""
+    trace = _Trace()
+    answered = threading.Event()
+    provider = _AfterOrProvider("looks good", answered)
+    _unrouted_review_flow(provider, trace, answered)().kickoff()
+    inline = trace.take()
+
+    paused = threading.Event()
+    flow_cls = _unrouted_review_flow(_AfterOrProvider(None, paused), trace, paused)
+    persistence = SQLiteFlowPersistence(db_path)
+    pending = flow_cls(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    kickoff = trace.take()
+
+    flow_cls.from_pending(pending.context.flow_id, persistence).resume("looks good")
+    return inline, kickoff, trace.take()
+
+
+class TestUnroutedReviewRestore:
+    """A review without `emit` restored with `from_pending` keeps the join
+    progress and the `or_` fire-once record of the run that paused."""
+
+    def test_join_with_a_member_completed_before_the_pause_runs_once(
+        self, tmp_path: Any
+    ) -> None:
+        inline, kickoff, resumed = _unrouted_review_runs(str(tmp_path / "f.db"))
+
+        assert inline.counts["join_am"] == 1
+        _assert_same_counts(("join_am",), inline, kickoff, resumed)
+
+    def test_or_listener_fired_before_the_pause_fires_once(self, tmp_path: Any) -> None:
+        inline, kickoff, resumed = _unrouted_review_runs(str(tmp_path / "f.db"))
+
+        assert kickoff.counts["or_am"] == 1
+        _assert_same_counts(("or_am",), inline, kickoff, resumed)
