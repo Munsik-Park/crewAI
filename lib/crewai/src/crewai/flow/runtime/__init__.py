@@ -16,6 +16,7 @@ import copy
 from datetime import datetime, timezone
 import enum
 import inspect
+import json
 import logging
 from pathlib import Path
 import threading
@@ -278,11 +279,16 @@ def _is_multi_event_or(
 def _earlier_output_value(value: Any) -> Any:
     """``value`` in the JSON-native form expressions read it in, or the string
     ``"<unserializable:TypeName>"`` when converting it raises, as a ``__repr__``
-    or a dataclass field of ``value`` can."""
+    or a dataclass field of ``value`` can, or when the converted value cannot be
+    encoded as JSON, as an int too long to turn into a string cannot."""
     try:
-        return to_serializable(value, max_depth=0)
+        converted = to_serializable(value, max_depth=0)
+        # The pending record is saved as JSON; a value that converts but does
+        # not encode would make that save raise.
+        json.dumps(converted)
     except Exception:
         return f"<unserializable:{type(value).__name__}>"
+    return converted
 
 
 def _usage_dict_to_metrics(usage: dict[str, Any] | None) -> UsageMetrics | None:
@@ -1145,8 +1151,9 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
     def _earlier_outputs_snapshot(self) -> list[EarlierMethodOutput]:
         """Copy the completed methods' outputs in the JSON-native form that
-        expressions read them in. A value that cannot be converted is copied as
-        a marker string, so that the pause is still saved."""
+        expressions read them in. A value that cannot be converted, or whose
+        converted form cannot be encoded as JSON, is copied as a marker string,
+        so that the pause is still saved."""
         records: list[EarlierMethodOutput] = []
         for entry in self._method_outputs:
             if not (
