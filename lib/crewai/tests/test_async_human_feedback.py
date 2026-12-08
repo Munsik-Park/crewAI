@@ -2591,6 +2591,104 @@ def test_earlier_output_whose_repr_raises_still_saves_a_pause_during_resume(
     assert resumed.counts["publish"] == 1
 
 
+# An int with more than 4300 digits: it converts unchanged, but CPython by default
+# refuses to turn it into a string, so it cannot be JSON-encoded.
+_TOO_LONG_INT = 10**5000
+
+
+def test_earlier_output_that_cannot_be_json_encoded_still_saves_the_kickoff_pause(
+    tmp_path: Any,
+) -> None:
+    """`seed` returns an int too long to JSON-encode before the routed review
+    `draft` pauses at kickoff. The pause is still saved, and the restored review
+    resumes: the outcome's listener runs."""
+    trace = _Trace()
+
+    class TooLongIntSeedFlow(Flow):
+        @start()
+        def seed(self) -> int:
+            trace.run("seed")
+            return _TOO_LONG_INT
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            trace.run("publish")
+            return "published"
+
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = TooLongIntSeedFlow(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    assert pending.context.method_name == "draft"
+    assert persistence.load_pending_feedback(pending.context.flow_id) is not None
+    trace.take()
+
+    flow = TooLongIntSeedFlow.from_pending(pending.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("approved")
+    resumed = trace.take()
+
+    assert resumed.counts["publish"] == 1
+
+
+def test_earlier_output_that_cannot_be_json_encoded_still_saves_a_pause_during_resume(
+    tmp_path: Any,
+) -> None:
+    """The review `first` is restored and resumed, which clears its record. In that
+    resume `seed` returns an int too long to JSON-encode before the routed review
+    `draft` pauses. The second pause is still saved, and the restored review
+    resumes: the outcome's listener runs."""
+    trace = _Trace()
+
+    class TooLongIntInResumeFlow(Flow):
+        @start()
+        @_review(_ScriptedProvider(), "prepare", "hold")
+        def first(self) -> str:
+            trace.run("first")
+            return "first-out"
+
+        @listen("prepare")
+        def seed(self) -> int:
+            trace.run("seed")
+            return _TOO_LONG_INT
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            trace.run("publish")
+            return "published"
+
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    first = TooLongIntInResumeFlow(persistence=persistence).kickoff()
+    assert isinstance(first, HumanFeedbackPending)
+    assert first.context.method_name == "first"
+
+    flow = TooLongIntInResumeFlow.from_pending(first.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        second = flow.resume("prepare")
+    assert isinstance(second, HumanFeedbackPending)
+    assert second.context.method_name == "draft"
+    assert persistence.load_pending_feedback(second.context.flow_id) is not None
+    trace.take()
+
+    flow = TooLongIntInResumeFlow.from_pending(second.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("approved")
+    resumed = trace.take()
+
+    assert resumed.counts["publish"] == 1
+
+
 def _chained_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
     """Review `r1` routes to `approved`, which triggers a second review `r2`."""
 
