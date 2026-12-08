@@ -22,13 +22,14 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
-from contextlib import AbstractContextManager, closing, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
+import portalocker.exceptions
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
@@ -44,6 +45,7 @@ from crewai.flow.async_feedback import (
 )
 from crewai.flow.persistence import SQLiteFlowPersistence
 from crewai.flow.persistence.base import FlowPersistence
+from crewai_core import lock_store
 
 
 # PendingFeedbackContext Tests
@@ -2940,6 +2942,197 @@ def test_reviewed_methods_own_output_the_store_refuses_still_fails_the_pause(
             "SELECT COUNT(*) FROM pending_feedback"
         ).fetchone()
     assert records == 0
+
+
+@dataclass
+class _BusyStore:
+    """Makes the `fail_at`-th save of a pending record fail once for a cause that
+    is not what the record holds, as a store shared with other writers can:
+    "lock_timeout", the store's lock is not acquired in time; "database_locked",
+    SQLite reports the database locked by another connection. Every other save
+    goes through."""
+
+    cause: str
+    fail_at: int
+    saves: int = 0
+    failures: int = 0
+    lock_times_out: bool = False
+
+    @property
+    def error(self) -> type[Exception]:
+        """What the store raises for that cause."""
+        if self.cause == "lock_timeout":
+            return portalocker.exceptions.LockException
+        return sqlite3.OperationalError
+
+    @contextmanager
+    def lock(self, name: str, *, timeout: float) -> Iterator[None]:
+        """Lock backend: when armed, times out as the built-in file lock does when
+        another process holds the lock; otherwise holds nothing, as the test runs
+        in one thread."""
+        if self.lock_times_out:
+            self.lock_times_out = False
+            self.failures += 1
+            raise portalocker.exceptions.LockException(
+                f"Failed to acquire lock '{name}' (timeout={timeout}s)"
+            )
+        yield
+
+    def before_save(self) -> None:
+        self.saves += 1
+        if self.saves != self.fail_at:
+            return
+        if self.cause == "lock_timeout":
+            self.lock_times_out = True
+            return
+        self.failures += 1
+        raise sqlite3.OperationalError("database is locked")
+
+
+def _busy_store_persistence(busy: _BusyStore) -> type[SQLiteFlowPersistence]:
+    class BusyStorePersistence(SQLiteFlowPersistence):
+        def save_pending_feedback(
+            self,
+            flow_uuid: str,
+            context: PendingFeedbackContext,
+            state_data: dict[str, Any] | BaseModel,
+        ) -> None:
+            busy.before_save()
+            super().save_pending_feedback(flow_uuid, context, state_data)
+
+    return BusyStorePersistence
+
+
+def _busy_store_flow(
+    arrangement: str, provider: _ScriptedProvider, trace: _Trace
+) -> type[Flow]:
+    """K: `seed`, then the routed review `draft`, which pauses at kickoff.
+    R: the routed review `first` pauses at kickoff; its resume runs `seed`, then
+    `draft` pauses. In both, `audit` listens to `draft` and records the method
+    outputs it finds."""
+
+    class SeedThenReviewFlow(Flow):
+        @start()
+        def seed(self) -> str:
+            trace.run("seed")
+            return "seed-out"
+
+        @listen(seed)
+        @_review(provider, "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen(draft)
+        def audit(self) -> None:
+            trace.saw("audit", self.method_outputs)
+            trace.run("audit")
+
+    class ReviewThenSeedFlow(Flow):
+        @start()
+        @_review(provider, "prepare", "hold")
+        def first(self) -> str:
+            trace.run("first")
+            return "first-out"
+
+        @listen("prepare")
+        def seed(self) -> str:
+            trace.run("seed")
+            return "seed-out"
+
+        @listen(seed)
+        @_review(provider, "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen(draft)
+        def audit(self) -> None:
+            trace.saw("audit", self.method_outputs)
+            trace.run("audit")
+
+    return SeedThenReviewFlow if arrangement == "K" else ReviewThenSeedFlow
+
+
+@pytest.mark.parametrize("arrangement", ["K", "R"])
+@pytest.mark.parametrize("cause", ["lock_timeout", "database_locked"])
+def test_store_busy_once_at_a_pause_does_not_drop_the_earlier_outputs(
+    cause: str, arrangement: str, tmp_path: Any
+) -> None:
+    """The first save of the pause at the routed review `draft`, at kickoff (K) or
+    during a resume (R), fails once because the store is busy, not because of
+    what the record holds; then the store saves again. That failure does not
+    drop the outputs of the methods completed before the pause: when the pause
+    is saved, `draft`'s listener `audit` reads them after the restore and resume,
+    as without pausing. When the pause is not saved, the store's error reaches
+    the caller, as before earlier outputs were saved with a pause."""
+    trace = _Trace()
+    inline = _kickoff_answered(
+        _busy_store_flow(
+            arrangement,
+            _ScriptedProvider({"first": ["prepare"], "draft": ["approved"]}),
+            trace,
+        ),
+        trace,
+    )
+    earlier = ("seed-out",) if arrangement == "K" else ("first-out", "seed-out")
+    (inline_seen,) = inline.seen["audit"]
+    assert all(output in inline_seen for output in earlier), inline_seen
+
+    flow_cls = _busy_store_flow(arrangement, _ScriptedProvider(), trace)
+    # K: the pause at `draft` is the first save; R: the second, after `first`'s.
+    busy = _BusyStore(cause, fail_at=1 if arrangement == "K" else 2)
+    persistence = _busy_store_persistence(busy)(str(tmp_path / "f.db"))
+    lock_store.set_lock_backend(busy.lock)
+    try:
+        flow = flow_cls(persistence=persistence)
+        if arrangement == "R":
+            with patch.object(
+                flow, "_collapse_to_outcome", side_effect=_outcome_from_reply
+            ):
+                first = flow.kickoff()
+            assert isinstance(first, HumanFeedbackPending)
+            assert first.context.method_name == "first"
+            flow = flow_cls.from_pending(first.context.flow_id, persistence)
+
+        outcome: Any
+        try:
+            with patch.object(
+                flow, "_collapse_to_outcome", side_effect=_outcome_from_reply
+            ):
+                if arrangement == "R":
+                    outcome = flow.resume("prepare")
+                else:
+                    outcome = flow.kickoff()
+        except busy.error as store_error:
+            outcome = store_error
+        assert busy.failures == 1, "the store did not fail at the pause"
+        trace.take()
+
+        saved = persistence.load_pending_feedback(flow.flow_id)
+        if saved is None:
+            assert isinstance(outcome, busy.error), (
+                f"no pending record was saved, but the pause returned {outcome!r}"
+            )
+        else:
+            assert saved[1].method_name == "draft"
+            flow = flow_cls.from_pending(flow.flow_id, persistence)
+            with patch.object(
+                flow, "_collapse_to_outcome", side_effect=_outcome_from_reply
+            ):
+                flow.resume("approved")
+    finally:
+        lock_store.set_lock_backend(None)
+    resumed = trace.take()
+
+    if saved is not None:
+        assert resumed.seen.get("audit"), "audit did not run on resume"
+        for seen in resumed.seen["audit"]:
+            missing = [output for output in earlier if output not in seen]
+            assert not missing, (
+                f"audit did not find the outputs {missing} of methods completed "
+                f"before the pause: {seen}"
+            )
 
 
 def _chained_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
