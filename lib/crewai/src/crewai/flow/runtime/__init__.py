@@ -275,6 +275,16 @@ def _is_multi_event_or(
     return operator == "or" and len(branches) > 1
 
 
+def _earlier_output_value(value: Any) -> Any:
+    """``value`` in the JSON-native form expressions read it in, or the string
+    ``"<unserializable:TypeName>"`` when converting it raises, as a ``__repr__``
+    or a dataclass field of ``value`` can."""
+    try:
+        return to_serializable(value, max_depth=0)
+    except Exception:
+        return f"<unserializable:{type(value).__name__}>"
+
+
 def _usage_dict_to_metrics(usage: dict[str, Any] | None) -> UsageMetrics | None:
     """Normalize an LLM call's raw usage dict into ``UsageMetrics``.
 
@@ -1135,7 +1145,8 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
     def _earlier_outputs_snapshot(self) -> list[EarlierMethodOutput]:
         """Copy the completed methods' outputs in the JSON-native form that
-        expressions read them in."""
+        expressions read them in. A value that cannot be converted is copied as
+        a marker string, so that the pause is still saved."""
         records: list[EarlierMethodOutput] = []
         for entry in self._method_outputs:
             if not (
@@ -1144,11 +1155,11 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 continue
             record = EarlierMethodOutput(
                 method=str(entry["method"]),
-                output=to_serializable(entry["output"], max_depth=0),
+                output=_earlier_output_value(entry["output"]),
             )
             if "human_feedback" in entry:
-                record["human_feedback"] = to_serializable(
-                    entry["human_feedback"], max_depth=0
+                record["human_feedback"] = _earlier_output_value(
+                    entry["human_feedback"]
                 )
             records.append(record)
         return records

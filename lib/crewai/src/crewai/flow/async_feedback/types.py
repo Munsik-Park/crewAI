@@ -128,7 +128,9 @@ class PendingFeedbackContext:
             shape; resume then starts with no such progress.
         earlier_outputs: Outputs of the methods that completed before the
             flow paused, in completion order, each converted to a JSON-native
-            value (objects that are not become dicts or strings).
+            value (objects that are not become dicts or strings). An output
+            whose conversion raises, as its ``__repr__`` or a dataclass field
+            can, is stored as the string ``"<unserializable:TypeName>"``.
             ``Flow.from_pending`` restores them so listeners read
             ``outputs.<method>`` as without pausing. ``method_outputs`` reads
             as without pausing only for JSON values; other outputs arrive
