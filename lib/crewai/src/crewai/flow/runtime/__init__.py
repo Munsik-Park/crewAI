@@ -1182,33 +1182,43 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         context: PendingFeedbackContext,
         state_data: dict[str, Any] | BaseModel,
     ) -> None:
-        """Save the pause with ``context``. If the persistence refuses the record
-        and it carries earlier method outputs, save it once more without them.
+        """Save the pause with ``context``. If the persistence refuses a record
+        that carries earlier method outputs, save it once more with them, and if
+        that is refused too, once more without them.
 
-        A store can refuse a record for its size or for a value it does not
-        accept, which no check here can foresee for every backend. The record
-        still holds all that resuming needs without the earlier outputs, so
-        outputs that cannot be stored do not lose the pause; after
-        ``from_pending`` listeners then read no earlier outputs. When the record
-        is refused without them too, the second error propagates."""
-        try:
+        A save can fail for a cause that passes, such as a lock not acquired in
+        time or a database another writer holds, or because the store refuses
+        the record for its size or for a value it does not accept; no check here
+        can tell these apart for every backend. Saving again with the outputs
+        keeps them when the cause has passed. A record refused again still holds
+        all that resuming needs without the earlier outputs, so outputs that
+        cannot be stored do not lose the pause; after ``from_pending`` listeners
+        then read no earlier outputs. When the record is refused without them
+        too, that error propagates. A record without earlier outputs is saved
+        once, and its failure propagates."""
+
+        def save() -> None:
             persistence.save_pending_feedback(
                 flow_uuid=context.flow_id, context=context, state_data=state_data
             )
-        except Exception as exc:
+
+        try:
+            save()
+        except Exception:
             if not context.earlier_outputs:
                 raise
-            # Only the type: a store's message can quote the stored content.
-            logger.warning(
-                "Saving paused flow %s with its earlier method outputs failed "
-                "(%s); saving it again without them",
-                context.flow_id,
-                type(exc).__name__,
-            )
-            context.earlier_outputs = None
-            persistence.save_pending_feedback(
-                flow_uuid=context.flow_id, context=context, state_data=state_data
-            )
+            try:
+                save()
+            except Exception as exc:
+                # Only the type: a store's message can quote the stored content.
+                logger.warning(
+                    "Saving paused flow %s with its earlier method outputs failed "
+                    "twice (%s); saving it again without them",
+                    context.flow_id,
+                    type(exc).__name__,
+                )
+                context.earlier_outputs = None
+                save()
 
     def _take_paused_as_start(self, context: PendingFeedbackContext) -> bool:
         """Whether the pause with ``context`` was raised by a start method's own

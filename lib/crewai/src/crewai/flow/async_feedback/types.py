@@ -142,9 +142,9 @@ class PendingFeedbackContext:
             as without pausing only for JSON values; other outputs arrive
             there in the converted form.
             ``None`` in the same cases as ``execution_progress``, and when
-            the persistence refused the pending record with them: the pause
-            was then saved without them, and listeners read no earlier
-            outputs after ``Flow.from_pending``.
+            the persistence refused the pending record with them twice in a
+            row: the pause was then saved without them, and listeners read no
+            earlier outputs after ``Flow.from_pending``.
         reached_as_start: Whether the reviewed method was running as a start
             method rather than as a listener when the flow paused; on resume
             the outcome of a review reached as a listener re-arms the fired
