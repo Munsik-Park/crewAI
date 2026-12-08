@@ -23,7 +23,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar
@@ -2687,6 +2687,259 @@ def test_earlier_output_that_cannot_be_json_encoded_still_saves_a_pause_during_r
     resumed = trace.take()
 
     assert resumed.counts["publish"] == 1
+
+
+class _StrictJsonPersistence(SQLiteFlowPersistence):
+    """A backend that stores strict JSON only: it refuses a pending record whose
+    context holds NaN, as a user-written backend may."""
+
+    def save_pending_feedback(
+        self,
+        flow_uuid: str,
+        context: PendingFeedbackContext,
+        state_data: dict[str, Any] | BaseModel,
+    ) -> None:
+        json.dumps(context.to_dict(), allow_nan=False)
+        super().save_pending_feedback(flow_uuid, context, state_data)
+
+
+def _length_limited_connect(limit: int) -> Callable[..., sqlite3.Connection]:
+    """`sqlite3.connect` whose connections refuse a string or blob longer than
+    `limit` characters or bytes: a store too small for some pending records."""
+    connect = sqlite3.connect
+
+    def limited_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
+        return connection
+
+    return limited_connect
+
+
+class _NamelessType(type):
+    """The names of its classes cannot be read while `names_readable` is False.
+    It is True outside a flow run, so that pytest, which reads the type name of
+    an argument whose repr raises, can report a failure."""
+
+    names_readable = True
+
+    @property
+    def __name__(cls) -> str:  # type: ignore[override]
+        if not _NamelessType.names_readable:
+            raise RuntimeError("type name unavailable")
+        return type.__dict__["__name__"].__get__(cls)
+
+
+class _NamelessOutput(metaclass=_NamelessType):
+    """A method output whose repr raises and whose type's name cannot be read."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError("representation unavailable")
+
+
+# Per value an earlier method returns: how to make it, the persistence that saves
+# the pause, and what holds while the flow runs.
+_EARLIER_VALUES: dict[
+    str,
+    tuple[
+        Callable[[], Any],
+        type[SQLiteFlowPersistence],
+        Callable[[], AbstractContextManager[Any]],
+    ],
+] = {
+    # Longer than the store accepts: SQLite's length limit is lowered from its
+    # default of 1,000,000,000 so that the test need not build such a string.
+    "store_size": (
+        lambda: "x" * 2_000_000,
+        SQLiteFlowPersistence,
+        lambda: patch.object(sqlite3, "connect", _length_limited_connect(1_000_000)),
+    ),
+    # A number a strict-JSON backend refuses.
+    "strict_backend_nan": (lambda: float("nan"), _StrictJsonPersistence, nullcontext),
+    # Neither converts nor names its type.
+    "type_name_raises": (
+        _NamelessOutput,
+        SQLiteFlowPersistence,
+        lambda: patch.object(_NamelessType, "names_readable", False),
+    ),
+}
+
+
+def _earlier_value_flows(
+    make: Callable[[], Any], trace: _Trace
+) -> dict[str, type[Flow]]:
+    """Flows in which `make()` is returned before the review `draft` pauses, and
+    `publish` runs once `draft` is answered:
+    K: `seed` returns it, then the routed review `draft` pauses at kickoff.
+    R: the routed review `first` pauses at kickoff; its resume runs `seed`, which
+    returns it, then `draft` pauses.
+    F: the routed review `r1`, answered without pausing, returns it, so its
+    feedback result carries it too; then `draft` pauses at kickoff.
+    UR: R with reviews without `emit`."""
+
+    class SeedThenReviewFlow(Flow):
+        @start()
+        def seed(self) -> Any:
+            trace.run("seed")
+            return make()
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> None:
+            trace.run("publish")
+
+    class ReviewThenSeedFlow(Flow):
+        @start()
+        @_review(_ScriptedProvider(), "prepare", "hold")
+        def first(self) -> str:
+            trace.run("first")
+            return "first-out"
+
+        @listen("prepare")
+        def seed(self) -> Any:
+            trace.run("seed")
+            return make()
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> None:
+            trace.run("publish")
+
+    class AnsweredReviewThenReviewFlow(Flow):
+        @start()
+        @_review(_ScriptedProvider({"r1": ["go"]}), "go", "stop")
+        def r1(self) -> Any:
+            trace.run("r1")
+            return make()
+
+        @listen("go")
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> None:
+            trace.run("publish")
+
+    class UnroutedReviewThenSeedFlow(Flow):
+        @start()
+        @human_feedback(message="Review:", provider=_ScriptedProvider())
+        def first(self) -> str:
+            trace.run("first")
+            return "first-out"
+
+        @listen(first)
+        def seed(self) -> Any:
+            trace.run("seed")
+            return make()
+
+        @listen(seed)
+        @human_feedback(message="Review:", provider=_ScriptedProvider())
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen(draft)
+        def publish(self) -> None:
+            trace.run("publish")
+
+    return {
+        "K": SeedThenReviewFlow,
+        "R": ReviewThenSeedFlow,
+        "F": AnsweredReviewThenReviewFlow,
+        "UR": UnroutedReviewThenSeedFlow,
+    }
+
+
+@pytest.mark.parametrize("arrangement", ["K", "R", "F", "UR"])
+@pytest.mark.parametrize("value", list(_EARLIER_VALUES))
+def test_pause_is_saved_whatever_earlier_methods_returned(
+    value: str, arrangement: str, tmp_path: Any
+) -> None:
+    """A method that completes before a review pauses returns a value that the
+    store refuses in the pending record, or one that neither converts nor names
+    its type. Each pause, at kickoff or during a resume, at a routed or an
+    unrouted review, is still saved, and the restored review resumes: the last
+    listener runs."""
+    make, persistence_cls, conditions = _EARLIER_VALUES[value]
+    trace = _Trace()
+    flow_cls = _earlier_value_flows(make, trace)[arrangement]
+    routed = arrangement != "UR"
+
+    with conditions():
+        persistence = persistence_cls(str(tmp_path / "f.db"))
+        flow = flow_cls(persistence=persistence)
+        with patch.object(
+            flow, "_collapse_to_outcome", side_effect=_outcome_from_reply
+        ):
+            pending = flow.kickoff()
+        assert isinstance(pending, HumanFeedbackPending)
+        assert persistence.load_pending_feedback(pending.context.flow_id) is not None
+
+        if arrangement in ("R", "UR"):
+            assert pending.context.method_name == "first"
+            flow = flow_cls.from_pending(pending.context.flow_id, persistence)
+            with patch.object(
+                flow, "_collapse_to_outcome", side_effect=_outcome_from_reply
+            ):
+                pending = flow.resume("prepare" if routed else "looks fine")
+            assert isinstance(pending, HumanFeedbackPending)
+            assert (
+                persistence.load_pending_feedback(pending.context.flow_id) is not None
+            )
+
+        assert pending.context.method_name == "draft"
+        trace.take()
+
+        flow = flow_cls.from_pending(pending.context.flow_id, persistence)
+        with patch.object(
+            flow, "_collapse_to_outcome", side_effect=_outcome_from_reply
+        ):
+            flow.resume("approved" if routed else "looks fine")
+    resumed = trace.take()
+
+    assert resumed.counts["publish"] == 1
+
+
+def test_reviewed_methods_own_output_the_store_refuses_still_fails_the_pause(
+    tmp_path: Any,
+) -> None:
+    """After `seed` completes, the routed review `draft` itself returns NaN, which
+    a strict-JSON backend refuses. Leaving the earlier outputs out of the pending
+    record does not help, so `kickoff` raises the backend's error and no pending
+    record is left."""
+
+    class OwnRefusedOutputFlow(Flow):
+        @start()
+        def seed(self) -> str:
+            return "seed-out"
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> float:
+            return float("nan")
+
+    db_path = str(tmp_path / "f.db")
+    flow = OwnRefusedOutputFlow(persistence=_StrictJsonPersistence(db_path))
+    with pytest.raises(ValueError, match="Out of range float"):
+        flow.kickoff()
+
+    with closing(sqlite3.connect(db_path)) as connection:
+        (records,) = connection.execute(
+            "SELECT COUNT(*) FROM pending_feedback"
+        ).fetchone()
+    assert records == 0
 
 
 def _chained_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
