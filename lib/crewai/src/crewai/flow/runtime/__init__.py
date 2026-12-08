@@ -1404,8 +1404,13 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 PendingListenerKey(key): set(names)
                 for key, names in progress["pending_events"].items()
             }
+            # Keep only listeners this flow still declares: a record saved before
+            # the flow changed can name one it no longer has, and re-arming or
+            # saving the set again looks each name up in the definition.
             instance._fired_or_listeners = {
-                FlowMethodName(name) for name in progress["fired_or_listeners"]
+                FlowMethodName(name)
+                for name in progress["fired_or_listeners"]
+                if name in instance._definition.methods
             }
             instance._completed_methods = {
                 FlowMethodName(name) for name in progress["completed_methods"]
