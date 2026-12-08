@@ -280,14 +280,19 @@ def _earlier_output_value(value: Any) -> Any:
     """``value`` in the JSON-native form expressions read it in, or the string
     ``"<unserializable:TypeName>"`` when converting it raises, as a ``__repr__``
     or a dataclass field of ``value`` can, or when the converted value cannot be
-    encoded as JSON, as an int too long to turn into a string cannot."""
+    encoded as JSON, as an int too long to turn into a string cannot. The string
+    is ``"<unserializable>"`` when the type's name cannot be read either."""
     try:
         converted = to_serializable(value, max_depth=0)
         # The pending record is saved as JSON; a value that converts but does
         # not encode would make that save raise.
         json.dumps(converted)
     except Exception:
-        return f"<unserializable:{type(value).__name__}>"
+        try:
+            return f"<unserializable:{type(value).__name__}>"
+        except Exception:
+            # A metaclass can make ``__name__`` raise; the pause must still be saved.
+            return "<unserializable>"
     return converted
 
 
@@ -1171,6 +1176,40 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
             records.append(record)
         return records
 
+    def _save_pending_feedback(
+        self,
+        persistence: FlowPersistence,
+        context: PendingFeedbackContext,
+        state_data: dict[str, Any] | BaseModel,
+    ) -> None:
+        """Save the pause with ``context``. If the persistence refuses the record
+        and it carries earlier method outputs, save it once more without them.
+
+        A store can refuse a record for its size or for a value it does not
+        accept, which no check here can foresee for every backend. The record
+        still holds all that resuming needs without the earlier outputs, so
+        outputs that cannot be stored do not lose the pause; after
+        ``from_pending`` listeners then read no earlier outputs. When the record
+        is refused without them too, the second error propagates."""
+        try:
+            persistence.save_pending_feedback(
+                flow_uuid=context.flow_id, context=context, state_data=state_data
+            )
+        except Exception as exc:
+            if not context.earlier_outputs:
+                raise
+            # Only the type: a store's message can quote the stored content.
+            logger.warning(
+                "Saving paused flow %s with its earlier method outputs failed "
+                "(%s); saving it again without them",
+                context.flow_id,
+                type(exc).__name__,
+            )
+            context.earlier_outputs = None
+            persistence.save_pending_feedback(
+                flow_uuid=context.flow_id, context=context, state_data=state_data
+            )
+
     def _take_paused_as_start(self, context: PendingFeedbackContext) -> bool:
         """Whether the pause with ``context`` was raised by a start method's own
         review; forgets the start-method pauses recorded so far."""
@@ -1772,11 +1811,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                 e.context.execution_progress = execution_progress
                 e.context.earlier_outputs = earlier_outputs
                 e.context.reached_as_start = paused_as_start
-                self.persistence.save_pending_feedback(
-                    flow_uuid=e.context.flow_id,
-                    context=e.context,
-                    state_data=state_data,
-                )
+                self._save_pending_feedback(self.persistence, e.context, state_data)
                 return e
             raise
 
@@ -2648,11 +2683,7 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     e.context.execution_progress = execution_progress
                     e.context.earlier_outputs = earlier_outputs
                     e.context.reached_as_start = paused_as_start
-                    self.persistence.save_pending_feedback(
-                        flow_uuid=e.context.flow_id,
-                        context=e.context,
-                        state_data=state_data,
-                    )
+                    self._save_pending_feedback(self.persistence, e.context, state_data)
 
                     # Return the pending exception instead of raising
                     # This allows the caller to handle the paused state gracefully

@@ -135,12 +135,16 @@ class PendingFeedbackContext:
             whose conversion raises, as its ``__repr__`` or a dataclass field
             can, or whose converted value cannot be encoded as JSON, as an int
             too long to turn into a string cannot, is stored as the string
-            ``"<unserializable:TypeName>"``.
+            ``"<unserializable:TypeName>"``, or ``"<unserializable>"`` when
+            its type's name cannot be read.
             ``Flow.from_pending`` restores them so listeners read
             ``outputs.<method>`` as without pausing. ``method_outputs`` reads
             as without pausing only for JSON values; other outputs arrive
             there in the converted form.
-            ``None`` in the same cases as ``execution_progress``.
+            ``None`` in the same cases as ``execution_progress``, and when
+            the persistence refused the pending record with them: the pause
+            was then saved without them, and listeners read no earlier
+            outputs after ``Flow.from_pending``.
         reached_as_start: Whether the reviewed method was running as a start
             method rather than as a listener when the flow paused; on resume
             the outcome of a review reached as a listener re-arms the fired
