@@ -3582,3 +3582,81 @@ def test_outcome_or_listener_of_a_reviewed_start_method_runs_as_without_pausing(
 
     assert inline.counts["note"] == kickoff.counts["note"] == 1
     _assert_same_counts(("note",), inline, kickoff, resumed)
+
+
+def _after_notify(flow: Flow) -> None:
+    _wait_for_outputs(flow, "notify-out")
+
+
+def test_restore_into_a_flow_without_a_fired_or_listener_runs_the_outcome_listeners(
+    tmp_path: Any,
+) -> None:
+    """A pause saved after the or_ listener `notify` fired, restored with
+    from_pending into a flow class that no longer declares `notify` (as after a
+    deploy that removed it), resumes: the outcome's listeners run and nothing
+    raises. `draft`, a routed review and so dispatched as a router, follows the
+    plain listener `mid`, which runs alongside `notify`."""
+    trace = _Trace()
+
+    class NotifyingReviewFlow(Flow):
+        @start()
+        def seed(self) -> str:
+            trace.run("seed")
+            return "seed-out"
+
+        @listen(seed)
+        def mid(self) -> str:
+            trace.run("mid")
+            return "mid-out"
+
+        @listen(mid)
+        @_review(_WaitingProvider(_after_notify), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen(or_(seed, draft))
+        def notify(self) -> str:
+            trace.run("notify")
+            return "notify-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            trace.run("publish")
+            return "publish-out"
+
+    class ReviewFlowWithoutNotify(Flow):
+        @start()
+        def seed(self) -> str:
+            trace.run("seed")
+            return "seed-out"
+
+        @listen(seed)
+        def mid(self) -> str:
+            trace.run("mid")
+            return "mid-out"
+
+        @listen(mid)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            trace.run("publish")
+            return "publish-out"
+
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = NotifyingReviewFlow(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    kickoff = trace.take()
+
+    flow = ReviewFlowWithoutNotify.from_pending(pending.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("approved")
+    resumed = trace.take()
+
+    assert kickoff.counts["notify"] == 1
+    assert kickoff.counts["publish"] == 0
+    assert resumed.counts["publish"] == 1

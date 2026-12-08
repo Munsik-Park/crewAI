@@ -4586,6 +4586,132 @@ def test_definition_built_outcome_or_listener_runs_as_without_pausing(tmp_path):
     assert _DUAL_ROLE.sent == answered
 
 
+class _StaleOrRun:
+    """What the steps of STALE_OR_REVIEW_YAML record, and the event that tells
+    the review's provider that `notify` has run."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._lock = threading.Lock()
+        self._ran: list[str] = []
+        self.notified = threading.Event()
+
+    def record(self, name: str) -> None:
+        with self._lock:
+            self._ran.append(name)
+
+    def take(self) -> Counter[str]:
+        with self._lock:
+            ran = Counter(self._ran)
+            self._ran.clear()
+        return ran
+
+
+_STALE_OR = _StaleOrRun()
+
+
+def _stale_or_seed(flow):
+    return "seed-out"
+
+
+def _stale_or_mid(flow):
+    return "mid-out"
+
+
+def _stale_or_draft(flow):
+    return "draft-out"
+
+
+def _stale_or_notify(flow):
+    _STALE_OR.record("notify")
+    _STALE_OR.notified.set()
+    return "notify-out"
+
+
+def _stale_or_publish(flow, result):
+    _STALE_OR.record("publish")
+    return "publish-out"
+
+
+class NotifiedThenPausingProvider:
+    """Pauses the review once `notify` has run."""
+
+    def request_feedback(self, context, flow):
+        if not _STALE_OR.notified.wait(10):
+            raise AssertionError("notify did not run before the review")
+        raise HumanFeedbackPending(context=context)
+
+
+# `draft`, a routed review and so dispatched as a router, is reached through the
+# plain step `mid`; the definition paused with also has the or_ step `notify`,
+# which fires on `seed` and runs alongside `mid`.
+STALE_OR_REVIEW_YAML = f"""
+schema: crewai.flow/v1
+name: StaleOrReviewFlow
+methods:
+  seed:
+    do:
+      ref: {__name__}:_stale_or_seed
+    start: true
+  mid:
+    do:
+      ref: {__name__}:_stale_or_mid
+    listen: seed
+  draft:
+    do:
+      ref: {__name__}:_stale_or_draft
+    listen: mid
+    human_feedback:
+      message: "Review:"
+      emit: [approved, rejected]
+      llm: gpt-4o-mini
+      provider: {__name__}:NotifiedThenPausingProvider
+  publish:
+    do:
+      ref: {__name__}:_stale_or_publish
+    listen: approved
+"""
+
+STALE_OR_REVIEW_WITH_NOTIFY_YAML = f"""{STALE_OR_REVIEW_YAML}  notify:
+    do:
+      ref: {__name__}:_stale_or_notify
+    listen:
+      or: [seed, draft]
+"""
+
+
+def test_definition_built_restore_without_a_fired_or_step_runs_the_outcome_listener(
+    tmp_path,
+):
+    """A pause saved after the or_ step `notify` fired, restored with from_pending
+    into a definition that no longer declares `notify`, resumes: the outcome's
+    listener runs and nothing raises."""
+    paused_definition = FlowDefinition.from_declaration(
+        contents=STALE_OR_REVIEW_WITH_NOTIFY_YAML
+    )
+    restored_definition = FlowDefinition.from_declaration(contents=STALE_OR_REVIEW_YAML)
+    _STALE_OR.reset()
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = Flow.from_declaration(
+        contents=paused_definition, persistence=persistence
+    ).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    kickoff = _STALE_OR.take()
+
+    resumed_flow = Flow.from_pending(
+        pending.context.flow_id, persistence, definition=restored_definition
+    )
+    with patch.object(resumed_flow, "_collapse_to_outcome", return_value="approved"):
+        resumed_flow.resume("approved")
+    resumed = _STALE_OR.take()
+
+    assert kickoff["notify"] == 1
+    assert kickoff["publish"] == 0
+    assert resumed["publish"] == 1
+
+
 @pytest.mark.parametrize("router", [False, True])
 def test_conditional_start_that_also_listens_runs_once_per_event(router):
     handler_routing = "router: true\n    emit: [done]" if router else ""
