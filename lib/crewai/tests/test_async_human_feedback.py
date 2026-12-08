@@ -2491,6 +2491,106 @@ def test_earlier_outputs_that_are_not_json_values_still_pause_and_resume(
         assert flow.resume("approved") == "published"
 
 
+class _ReprRaisingOutput:
+    """A method output whose repr raises."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError("representation unavailable")
+
+
+def test_earlier_output_whose_repr_raises_still_saves_the_kickoff_pause(
+    tmp_path: Any,
+) -> None:
+    """`seed` returns an output whose repr raises before the routed review `draft`
+    pauses at kickoff. The pause is still saved, and the restored review resumes:
+    the outcome's listener runs."""
+    trace = _Trace()
+
+    class ReprRaisingSeedFlow(Flow):
+        @start()
+        def seed(self) -> _ReprRaisingOutput:
+            trace.run("seed")
+            return _ReprRaisingOutput()
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            trace.run("publish")
+            return "published"
+
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    pending = ReprRaisingSeedFlow(persistence=persistence).kickoff()
+    assert isinstance(pending, HumanFeedbackPending)
+    assert pending.context.method_name == "draft"
+    assert persistence.load_pending_feedback(pending.context.flow_id) is not None
+    trace.take()
+
+    flow = ReprRaisingSeedFlow.from_pending(pending.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("approved")
+    resumed = trace.take()
+
+    assert resumed.counts["publish"] == 1
+
+
+def test_earlier_output_whose_repr_raises_still_saves_a_pause_during_resume(
+    tmp_path: Any,
+) -> None:
+    """The review `first` is restored and resumed, which clears its record. In that
+    resume `seed` returns an output whose repr raises before the routed review
+    `draft` pauses. The second pause is still saved, and the restored review
+    resumes: the outcome's listener runs."""
+    trace = _Trace()
+
+    class ReprRaisingInResumeFlow(Flow):
+        @start()
+        @_review(_ScriptedProvider(), "prepare", "hold")
+        def first(self) -> str:
+            trace.run("first")
+            return "first-out"
+
+        @listen("prepare")
+        def seed(self) -> _ReprRaisingOutput:
+            trace.run("seed")
+            return _ReprRaisingOutput()
+
+        @listen(seed)
+        @_review(_ScriptedProvider(), "approved", "rejected")
+        def draft(self) -> str:
+            trace.run("draft")
+            return "draft-out"
+
+        @listen("approved")
+        def publish(self) -> str:
+            trace.run("publish")
+            return "published"
+
+    persistence = SQLiteFlowPersistence(str(tmp_path / "f.db"))
+    first = ReprRaisingInResumeFlow(persistence=persistence).kickoff()
+    assert isinstance(first, HumanFeedbackPending)
+    assert first.context.method_name == "first"
+
+    flow = ReprRaisingInResumeFlow.from_pending(first.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        second = flow.resume("prepare")
+    assert isinstance(second, HumanFeedbackPending)
+    assert second.context.method_name == "draft"
+    assert persistence.load_pending_feedback(second.context.flow_id) is not None
+    trace.take()
+
+    flow = ReprRaisingInResumeFlow.from_pending(second.context.flow_id, persistence)
+    with patch.object(flow, "_collapse_to_outcome", side_effect=_outcome_from_reply):
+        flow.resume("approved")
+    resumed = trace.take()
+
+    assert resumed.counts["publish"] == 1
+
+
 def _chained_review_flow(provider: _ScriptedProvider, trace: _Trace) -> type[Flow]:
     """Review `r1` routes to `approved`, which triggers a second review `r2`."""
 
