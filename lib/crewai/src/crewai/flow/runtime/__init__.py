@@ -16,6 +16,7 @@ import copy
 from datetime import datetime, timezone
 import enum
 import inspect
+import json
 import logging
 from pathlib import Path
 import threading
@@ -85,6 +86,8 @@ from crewai.execution import (
     get_execution_uuid,
 )
 from crewai.flow.async_feedback.types import (
+    EarlierMethodOutput,
+    ExecutionProgress,
     HumanFeedbackPending,
     HumanFeedbackProvider,
     PendingFeedbackContext,
@@ -137,6 +140,7 @@ from crewai.state.checkpoint_config import (
 )
 from crewai.telemetry.tracing.context import get_trace_session
 from crewai.utilities.declarative_refs import InvalidRefError, resolve_ref
+from crewai.utilities.serialization import to_serializable
 
 
 if TYPE_CHECKING:
@@ -270,6 +274,26 @@ def _is_multi_event_or(
 
     operator, branches = _condition_branches(condition)
     return operator == "or" and len(branches) > 1
+
+
+def _earlier_output_value(value: Any) -> Any:
+    """``value`` in the JSON-native form expressions read it in, or the string
+    ``"<unserializable:TypeName>"`` when converting it raises, as a ``__repr__``
+    or a dataclass field of ``value`` can, or when the converted value cannot be
+    encoded as JSON, as an int too long to turn into a string cannot. The string
+    is ``"<unserializable>"`` when the type's name cannot be read either."""
+    try:
+        converted = to_serializable(value, max_depth=0)
+        # The pending record is saved as JSON; a value that converts but does
+        # not encode would make that save raise.
+        json.dumps(converted)
+    except Exception:
+        try:
+            return f"<unserializable:{type(value).__name__}>"
+        except Exception:
+            # A metaclass can make ``__name__`` raise; the pause must still be saved.
+            return "<unserializable>"
+    return converted
 
 
 def _usage_dict_to_metrics(usage: dict[str, Any] | None) -> UsageMetrics | None:
@@ -808,6 +832,9 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
     _cel_now: datetime | None = PrivateAttr(default=None)
     _event_futures: list[Future[None]] = PrivateAttr(default_factory=list)
     _pending_feedback_context: PendingFeedbackContext | None = PrivateAttr(default=None)
+    _start_method_pauses: list[PendingFeedbackContext] = PrivateAttr(
+        default_factory=list
+    )
     _human_feedback_method_outputs: dict[str, Any] = PrivateAttr(default_factory=dict)
     _input_history: list[InputHistoryEntry] = PrivateAttr(default_factory=list)
     _state: Any = PrivateAttr(default=None)
@@ -1081,6 +1108,125 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         result: list[str] = self.memory.extract_memories(content)
         return result
 
+    def _execution_progress_snapshot(self, paused_method: str) -> ExecutionProgress:
+        """Copy the listener bookkeeping that a resumed run needs.
+
+        Each partly met condition keeps only the trigger names that condition
+        declares, so router return values and other triggers it does not name
+        are left out; a condition left with none of its names is dropped.
+        A fired ``or_`` listener is kept only if it completed or its condition
+        names ``paused_method``.
+        """
+        pending_events: dict[str, list[str]] = {}
+        for key, seen in self._pending_events.items():
+            key_str = str(key)
+            is_start_key = key_str.startswith("start:")
+            method_name = key_str.removeprefix("start:") if is_start_key else key_str
+            if method_name not in self._definition.methods:
+                continue
+            condition = (
+                self._start_condition(FlowMethodName(method_name))
+                if is_start_key
+                else self._listen_condition(FlowMethodName(method_name))
+            )
+            if condition is None:
+                continue
+            kept = sorted(seen & set(_iter_condition_events(condition)))
+            if kept:
+                pending_events[key_str] = kept
+        with self._or_listeners_lock:
+            fired = set(self._fired_or_listeners)
+        # A fired listener that has not completed was interrupted by the pause
+        # and must run again on its next trigger, unless its condition names
+        # the paused method: that one fires once whether or not it finished.
+        fired_or_listeners = sorted(
+            str(name)
+            for name in fired
+            if name in self._completed_methods
+            or (
+                (condition := self._listen_condition(name)) is not None
+                and paused_method in _iter_condition_events(condition)
+            )
+        )
+        return ExecutionProgress(
+            pending_events=pending_events,
+            fired_or_listeners=fired_or_listeners,
+            completed_methods=sorted(map(str, self._completed_methods)),
+        )
+
+    def _earlier_outputs_snapshot(self) -> list[EarlierMethodOutput]:
+        """Copy the completed methods' outputs in the JSON-native form that
+        expressions read them in. A value that cannot be converted, or whose
+        converted form cannot be encoded as JSON, is copied as a marker string,
+        so that the pause is still saved."""
+        records: list[EarlierMethodOutput] = []
+        for entry in self._method_outputs:
+            if not (
+                isinstance(entry, dict) and "method" in entry and "output" in entry
+            ):
+                continue
+            record = EarlierMethodOutput(
+                method=str(entry["method"]),
+                output=_earlier_output_value(entry["output"]),
+            )
+            if "human_feedback" in entry:
+                record["human_feedback"] = _earlier_output_value(
+                    entry["human_feedback"]
+                )
+            records.append(record)
+        return records
+
+    def _save_pending_feedback(
+        self,
+        persistence: FlowPersistence,
+        context: PendingFeedbackContext,
+        state_data: dict[str, Any] | BaseModel,
+    ) -> None:
+        """Save the pause with ``context``. If the persistence refuses a record
+        that carries earlier method outputs, save it once more with them, and if
+        that is refused too, once more without them.
+
+        A save can fail for a cause that passes, such as a lock not acquired in
+        time or a database another writer holds, or because the store refuses
+        the record for its size or for a value it does not accept; no check here
+        can tell these apart for every backend. Saving again with the outputs
+        keeps them when the cause has passed. A record refused again still holds
+        all that resuming needs without the earlier outputs, so outputs that
+        cannot be stored do not lose the pause; after ``from_pending`` listeners
+        then read no earlier outputs. When the record is refused without them
+        too, that error propagates. A record without earlier outputs is saved
+        once, and its failure propagates."""
+
+        def save() -> None:
+            persistence.save_pending_feedback(
+                flow_uuid=context.flow_id, context=context, state_data=state_data
+            )
+
+        try:
+            save()
+        except Exception:
+            if not context.earlier_outputs:
+                raise
+            try:
+                save()
+            except Exception as exc:
+                # Only the type: a store's message can quote the stored content.
+                logger.warning(
+                    "Saving paused flow %s with its earlier method outputs failed "
+                    "twice (%s); saving it again without them",
+                    context.flow_id,
+                    type(exc).__name__,
+                )
+                context.earlier_outputs = None
+                save()
+
+    def _take_paused_as_start(self, context: PendingFeedbackContext) -> bool:
+        """Whether the pause with ``context`` was raised by a start method's own
+        review; forgets the start-method pauses recorded so far."""
+        paused_as_start = any(paused is context for paused in self._start_method_pauses)
+        self._start_method_pauses.clear()
+        return paused_as_start
+
     def _clear_or_listeners(self) -> None:
         """Clear fired OR listeners for cyclic flows."""
         with self._or_listeners_lock:
@@ -1319,6 +1465,27 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         instance._initialize_state(state_data)
         instance._pending_feedback_context = pending_context
         instance._is_execution_resuming = True
+        progress = pending_context.execution_progress
+        if progress is not None:
+            instance._pending_events = {
+                PendingListenerKey(key): set(names)
+                for key, names in progress["pending_events"].items()
+            }
+            # Keep only listeners this flow still declares: a record saved before
+            # the flow changed can name one it no longer has, and re-arming or
+            # saving the set again looks each name up in the definition.
+            instance._fired_or_listeners = {
+                FlowMethodName(name)
+                for name in progress["fired_or_listeners"]
+                if name in instance._definition.methods
+            }
+            instance._completed_methods = {
+                FlowMethodName(name) for name in progress["completed_methods"]
+            }
+        if pending_context.earlier_outputs is not None:
+            instance._method_outputs = [
+                dict(entry) for entry in pending_context.earlier_outputs
+            ]
         # Seed the match id so the resume-phase listener filters its own
         # LLM events (which run with `current_flow_id == instance.flow_id`)
         # instead of dropping or absorbing unrelated ones. Must stay
@@ -1588,6 +1755,23 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
         try:
             if emit and collapsed_outcome:
+                # As in a run that is not paused: the reviewed method's own
+                # listeners and routers get the outcome label and finish before
+                # the outcome's listeners start.
+                reviewed_method = FlowMethodName(context.method_name)
+                await self._execute_listeners(reviewed_method, collapsed_outcome)
+                reached_as_start = (
+                    context.reached_as_start
+                    if context.reached_as_start is not None
+                    else reviewed_method in self._start_method_names()
+                )
+                if not reached_as_start:
+                    # A routed review reached as a listener emits its outcome as
+                    # a router result, which re-arms the fired or_() listeners
+                    # on it.
+                    self._rearm_or_listeners_for_trigger(
+                        FlowMethodName(collapsed_outcome)
+                    )
                 await self._execute_listeners(
                     FlowMethodName(collapsed_outcome),
                     result,
@@ -1612,6 +1796,12 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     if isinstance(self._state, dict)
                     else self._state.model_dump()
                 )
+                # Same cut as at kickoff: taken with the state, attached at the save.
+                execution_progress = self._execution_progress_snapshot(
+                    e.context.method_name
+                )
+                earlier_outputs = self._earlier_outputs_snapshot()
+                paused_as_start = self._take_paused_as_start(e.context)
                 future = crewai_event_bus.emit(
                     self,
                     FlowPausedEvent(
@@ -1628,11 +1818,10 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                     await asyncio.wrap_future(future)
                 if session := get_trace_session():
                     e.context.trace_context = session.context.otel_resume_context
-                self.persistence.save_pending_feedback(
-                    flow_uuid=e.context.flow_id,
-                    context=e.context,
-                    state_data=state_data,
-                )
+                e.context.execution_progress = execution_progress
+                e.context.earlier_outputs = earlier_outputs
+                e.context.reached_as_start = paused_as_start
+                self._save_pending_feedback(self.persistence, e.context, state_data)
                 return e
             raise
 
@@ -2463,6 +2652,15 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
                         if isinstance(self._state, dict)
                         else self._state.model_dump()
                     )
+                    # Taken together with the state so that the progress and
+                    # outputs saved count only completions whose writes are in
+                    # state_data; attached to the context only at the save, so
+                    # paused-event handlers cannot change them.
+                    execution_progress = self._execution_progress_snapshot(
+                        e.context.method_name
+                    )
+                    earlier_outputs = self._earlier_outputs_snapshot()
+                    paused_as_start = self._take_paused_as_start(e.context)
                     # Emit flow paused event
                     future = crewai_event_bus.emit(
                         self,
@@ -2492,11 +2690,10 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
 
                     if session := get_trace_session():
                         e.context.trace_context = session.context.otel_resume_context
-                    self.persistence.save_pending_feedback(
-                        flow_uuid=e.context.flow_id,
-                        context=e.context,
-                        state_data=state_data,
-                    )
+                    e.context.execution_progress = execution_progress
+                    e.context.earlier_outputs = earlier_outputs
+                    e.context.reached_as_start = paused_as_start
+                    self._save_pending_feedback(self.persistence, e.context, state_data)
 
                     # Return the pending exception instead of raising
                     # This allows the caller to handle the paused state gracefully
@@ -2862,9 +3059,16 @@ class Flow(BaseModel, Generic[T], metaclass=FlowMeta):
         method = self._methods[start_method_name]
         enhanced_method = self._inject_trigger_payload_for_start_method(method)
 
-        result, finished_event_id = await self._execute_method(
-            start_method_name, enhanced_method
-        )
+        try:
+            result, finished_event_id = await self._execute_method(
+                start_method_name, enhanced_method
+            )
+        except HumanFeedbackPending as e:
+            if e.context.method_name == start_method_name:
+                # Kept aside until the pause is saved, so that paused-event
+                # handlers cannot see or change how the review was reached.
+                self._start_method_pauses.append(e.context)
+            raise
 
         # If start method is a router, use its result as an additional trigger
         if self._is_router(start_method_name) and result is not None:

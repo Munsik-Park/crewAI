@@ -8,11 +8,85 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
+
+# pydantic accepts typing.TypedDict only from Python 3.12 on.
+from typing_extensions import NotRequired, TypedDict
 
 
 if TYPE_CHECKING:
     from crewai.flow.flow import Flow
+
+
+class ExecutionProgress(TypedDict):
+    """Listener bookkeeping of a paused flow, restored on resume.
+
+    Attributes:
+        pending_events: Partly met listener conditions, by listener key, with
+            the trigger names of that condition that have already occurred.
+        fired_or_listeners: Multi-event ``or_`` listeners that already fired.
+        completed_methods: Methods that completed before the flow paused.
+    """
+
+    pending_events: dict[str, list[str]]
+    fired_or_listeners: list[str]
+    completed_methods: list[str]
+
+
+class EarlierMethodOutput(TypedDict):
+    """One completed method's output, in JSON-native form."""
+
+    method: str
+    output: Any
+    human_feedback: NotRequired[Any]
+
+
+def _copy_earlier_outputs(value: Any) -> list[EarlierMethodOutput] | None:
+    """Return a copy of ``value`` if it is a list of output records, else ``None``."""
+    if not isinstance(value, list):
+        return None
+    records: list[EarlierMethodOutput] = []
+    for entry in value:
+        if not (
+            isinstance(entry, dict)
+            and isinstance(entry.get("method"), str)
+            and "output" in entry
+        ):
+            return None
+        record = EarlierMethodOutput(method=entry["method"], output=entry["output"])
+        if "human_feedback" in entry:
+            record["human_feedback"] = entry["human_feedback"]
+        records.append(record)
+    return records
+
+
+def _is_str_list(value: Any) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _copy_execution_progress(value: Any) -> ExecutionProgress | None:
+    """Return a JSON-native copy of ``value``, or ``None`` if it is not shaped
+    like ``ExecutionProgress``."""
+    if not isinstance(value, dict):
+        return None
+    pending_events = value.get("pending_events")
+    fired_or_listeners = value.get("fired_or_listeners")
+    completed_methods = value.get("completed_methods")
+    if not (
+        isinstance(pending_events, dict)
+        and all(
+            isinstance(key, str) and _is_str_list(names)
+            for key, names in pending_events.items()
+        )
+        and _is_str_list(fired_or_listeners)
+        and _is_str_list(completed_methods)
+    ):
+        return None
+    return ExecutionProgress(
+        pending_events={key: list(names) for key, names in pending_events.items()},
+        fired_or_listeners=list(fired_or_listeners),
+        completed_methods=list(completed_methods),
+    )
 
 
 @dataclass
@@ -43,6 +117,39 @@ class PendingFeedbackContext:
             new uuid. New pauses always store a value.
         trace_context: Previous trace and root span IDs, used to link the resumed
             execution segment. Absent when execution tracing was disabled.
+        execution_progress: Which listener conditions were partly met, which
+            ``or_`` listeners had fired and which methods had completed when
+            the flow paused; ``Flow.from_pending`` restores it so joins and
+            fire-once listeners continue on resume. It holds only method and
+            trigger names, never state values, outputs or feedback. The names
+            are those the flow's definition declares, except in
+            ``completed_methods`` after ``Flow.from_pending``: a completed
+            method that the restored flow no longer declares keeps its name
+            there, and a later pause saves it again. ``None`` on the context a
+            provider receives (it is set when the pause is saved), for rows
+            persisted before this field existed, and for a stored value not of
+            this shape; resume then starts with no such progress.
+        earlier_outputs: Outputs of the methods that completed before the
+            flow paused, in completion order, each converted to a JSON-native
+            value (objects that are not become dicts or strings). An output
+            whose conversion raises, as its ``__repr__`` or a dataclass field
+            can, or whose converted value cannot be encoded as JSON, as an int
+            too long to turn into a string cannot, is stored as the string
+            ``"<unserializable:TypeName>"``, or ``"<unserializable>"`` when
+            its type's name cannot be read.
+            ``Flow.from_pending`` restores them so listeners read
+            ``outputs.<method>`` as without pausing. ``method_outputs`` reads
+            as without pausing only for JSON values; other outputs arrive
+            there in the converted form.
+            ``None`` in the same cases as ``execution_progress``, and when
+            the persistence refused the pending record with them twice in a
+            row: the pause was then saved without them, and listeners read no
+            earlier outputs after ``Flow.from_pending``.
+        reached_as_start: Whether the reviewed method was running as a start
+            method rather than as a listener when the flow paused; on resume
+            the outcome of a review reached as a listener re-arms the fired
+            ``or_`` listeners on it. ``None`` in the same cases as
+            ``execution_progress``.
 
     Example:
         ```python
@@ -70,6 +177,9 @@ class PendingFeedbackContext:
     requested_at: datetime = field(default_factory=datetime.now)
     execution_uuid: str | None = None
     trace_context: tuple[int, int] | None = None
+    execution_progress: ExecutionProgress | None = None
+    earlier_outputs: list[EarlierMethodOutput] | None = None
+    reached_as_start: bool | None = None
 
     @staticmethod
     def _make_json_safe(value: Any) -> Any:
@@ -116,6 +226,9 @@ class PendingFeedbackContext:
             "requested_at": self.requested_at.isoformat(),
             "execution_uuid": self.execution_uuid,
             "trace_context": list(self.trace_context) if self.trace_context else None,
+            "execution_progress": _copy_execution_progress(self.execution_progress),
+            "earlier_outputs": _copy_earlier_outputs(self.earlier_outputs),
+            "reached_as_start": self.reached_as_start,
         }
 
     @classmethod
@@ -142,6 +255,10 @@ class PendingFeedbackContext:
         ):
             trace_context = None
 
+        reached_as_start = data.get("reached_as_start")
+        if not isinstance(reached_as_start, bool):
+            reached_as_start = None
+
         return cls(
             flow_id=data["flow_id"],
             flow_class=data["flow_class"],
@@ -157,6 +274,9 @@ class PendingFeedbackContext:
             trace_context=(trace_context[0], trace_context[1])
             if trace_context
             else None,
+            execution_progress=_copy_execution_progress(data.get("execution_progress")),
+            earlier_outputs=_copy_earlier_outputs(data.get("earlier_outputs")),
+            reached_as_start=reached_as_start,
         )
 
 
