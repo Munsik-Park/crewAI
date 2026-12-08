@@ -121,11 +121,14 @@ class PendingFeedbackContext:
             ``or_`` listeners had fired and which methods had completed when
             the flow paused; ``Flow.from_pending`` restores it so joins and
             fire-once listeners continue on resume. It holds only method and
-            trigger names that the flow's definition declares, never state
-            values, outputs or feedback. ``None`` on the context a provider
-            receives (it is set when the pause is saved), for rows persisted
-            before this field existed, and for a stored value not of this
-            shape; resume then starts with no such progress.
+            trigger names, never state values, outputs or feedback. The names
+            are those the flow's definition declares, except in
+            ``completed_methods`` after ``Flow.from_pending``: a completed
+            method that the restored flow no longer declares keeps its name
+            there, and a later pause saves it again. ``None`` on the context a
+            provider receives (it is set when the pause is saved), for rows
+            persisted before this field existed, and for a stored value not of
+            this shape; resume then starts with no such progress.
         earlier_outputs: Outputs of the methods that completed before the
             flow paused, in completion order, each converted to a JSON-native
             value (objects that are not become dicts or strings). An output
